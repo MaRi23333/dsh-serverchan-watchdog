@@ -644,24 +644,35 @@ interface PushResult {
   outcome: Exclude<FireOutcome, 'deferred'>
 }
 
-/** POST one ServerChan message (form-urlencoded; success = HTTP 200 + JSON code 0). */
+/**
+ * POST one ServerChan message. Classic and SC3 endpoints take form-urlencoded
+ * fields and report success as HTTP 200 + JSON code 0; Server酱 Max (/v1/send)
+ * takes JSON, authenticates with a Bearer header and reports success as HTTP
+ * 200 + pushid/message_id (it has no code field).
+ */
 async function sendPush(
   url: string,
   proxy: string,
   title: string,
   desp: string,
   fetchImpl: typeof undiciFetch = undiciFetch,
+  credential = '',
 ): Promise<PushResult> {
-  const body = new URLSearchParams()
-  body.set('title', title)
-  body.set('desp', desp)
+  const bearer = /^scx-\d+-[A-Za-z0-9]{24}$/.test(credential) ? credential : ''
+  const form = new URLSearchParams()
+  form.set('title', title)
+  form.set('desp', desp)
+  const body = bearer === '' ? form.toString() : JSON.stringify({ title, desp })
+  const headers = bearer === ''
+    ? { 'content-type': 'application/x-www-form-urlencoded' }
+    : { 'content-type': 'application/json', authorization: `Bearer ${bearer}` }
   let dispatcher: ProxyAgent | undefined
   try {
     dispatcher = proxy !== '' ? new ProxyAgent(proxy) : undefined
     const response = await fetchImpl(url, {
       method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: body.toString(),
+      headers,
+      body,
       signal: AbortSignal.timeout(20_000),
       redirect: 'manual',
       ...(dispatcher === undefined ? {} : { dispatcher }),
@@ -671,13 +682,19 @@ async function sendPush(
       const outcome = response.status >= 500 && response.status <= 599 ? 'retryable-failure' : 'terminal-failure'
       return { ok: false, message: `HTTP ${response.status}`, outcome }
     }
-    let code: unknown
+    let parsed: { code?: unknown; pushid?: unknown; message_id?: unknown }
     try {
-      code = (JSON.parse(text) as { code?: unknown }).code
+      parsed = JSON.parse(text) as typeof parsed
     } catch {
       return { ok: false, message: 'unexpected response body', outcome: 'terminal-failure' }
     }
-    if (code !== 0) return { ok: false, message: 'server code indicates failure', outcome: 'terminal-failure' }
+    // Max has no `code` field: a 200 carrying pushid/message_id is a success.
+    if (bearer !== '') {
+      return parsed.pushid !== undefined || parsed.message_id !== undefined
+        ? { ok: true, message: 'pushed', outcome: 'delivered' }
+        : { ok: false, message: 'server code indicates failure', outcome: 'terminal-failure' }
+    }
+    if (parsed.code !== 0) return { ok: false, message: 'server code indicates failure', outcome: 'terminal-failure' }
     return { ok: true, message: 'pushed', outcome: 'delivered' }
   } catch (error) {
     // Never echo raw error text: undici/node may include the request URL
@@ -820,7 +837,7 @@ export function apply(ctx: Context, config: Config): void {
   const pushNow = async (credential: string, title: string, desp: string): Promise<PushResult> => {
     const url = buildPushUrl(credential)
     if (url === null) return { ok: false, message: 'SendKey/URL 无效或未配置', outcome: 'terminal-failure' }
-    return sendPush(url, settings().proxy, title, desp)
+    return sendPush(url, settings().proxy, title, desp, undiciFetch, credential)
   }
 
   const tracker = new PendingTracker({

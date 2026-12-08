@@ -211,12 +211,15 @@ export function minutesValue(value: unknown, min: number, max: number): number |
 
 /**
  * Resolve a ServerChan delivery URL from a credential that is either a full
- * https push URL (ServerChan's own hosts only), an sctp SendKey
- * ("sctp<uid>t<rest>"), or a classic SendKey.
+ * https push URL (ServerChan's own hosts only), a Server酱 Max SendKey
+ * ("scx-<uid>-<24 base62>"), an sctp SendKey ("sctp<uid>t<rest>"), or a
+ * classic SendKey.
  * @returns the delivery URL, or null for an empty/malformed credential. A
  *   full URL on any other host, an http:// URL, or an uppercase "SCTP" key is
  *   rejected — an arbitrary host would turn the config endpoint into a
- *   form-POST proxy and leak the key; the official hosts are fixed.
+ *   form-POST proxy and leak the key; the official hosts are fixed. A Max key
+ *   maps to the account's /v1/send endpoint, which authenticates with a Bearer
+ *   header, so the caller must hand the same credential to sendPush.
  */
 export function buildPushUrl(credential: string): string | null {
   const value = credential.trim()
@@ -242,6 +245,13 @@ export function buildPushUrl(credential: string): string | null {
   // Any other URL-shaped credential (http://, ftp://, …) is rejected up front
   // instead of being misused as a classic SendKey.
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) return null
+  // Server酱 Max keys are strictly `scx-<uid>-<24 base62>` and are
+  // case-sensitive; the key never appears in the URL, so a malformed one cannot
+  // be misrouted to another service.
+  if (value.startsWith('scx-')) {
+    const match = /^scx-(\d+)-[A-Za-z0-9]{24}$/.exec(value)
+    return match === null ? null : `https://${match[1]}.max.ft07.com/v1/send`
+  }
   if (value.startsWith('sctp')) {
     const match = /^sctp(\d+)t[A-Za-z0-9_-]+$/.exec(value)
     return match === null ? null : `https://${match[1]}.push.ft07.com/send/${value}.send`

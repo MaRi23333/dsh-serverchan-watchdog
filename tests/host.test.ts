@@ -308,6 +308,35 @@ test('sendPush posts form-urlencoded and accepts code 0', async () => {
   assert.equal(body.get('desp'), '正文')
 })
 
+test('sendPush posts JSON with a Bearer header for a max SendKey', async () => {
+  const holder: { current: { url: string; init: RequestInit } | null } = { current: null }
+  const fetchStub = asFetch(async (url: string, init?: RequestInit) => {
+    holder.current = { url, init: init ?? {} }
+    return new Response(JSON.stringify({ pushid: '401', message_id: '401' }), { status: 200 })
+  })
+  const key = 'scx-10586-AbCdEfGhIjKlMnOpQrStUvWx'
+  const result = await sendPush(
+    'https://10586.max.ft07.com/v1/send', '', '标题', '正文', fetchStub, key,
+  )
+  assert.equal(result.ok, true)
+  assert.equal(result.outcome, 'delivered')
+  const headers = holder.current?.init.headers as Record<string, string>
+  assert.equal(headers['content-type'], 'application/json')
+  assert.equal(headers.authorization, `Bearer ${key}`)
+  const body = JSON.parse(String(holder.current?.init.body)) as { title: string; desp: string }
+  assert.equal(body.title, '标题')
+  assert.equal(body.desp, '正文')
+})
+
+test('sendPush treats a max 200 without pushid as failure', async () => {
+  const fetchStub = asFetch(async () => new Response(JSON.stringify({ code: 'invalid_key' }), { status: 200 }))
+  const result = await sendPush(
+    'https://10586.max.ft07.com/v1/send', '', 't', 'd', fetchStub, 'scx-10586-AbCdEfGhIjKlMnOpQrStUvWx',
+  )
+  assert.equal(result.ok, false)
+  assert.equal(result.outcome, 'terminal-failure')
+})
+
 test('sendPush reports failures without leaking the URL/key', async () => {
   const throwing = asFetch(async () => {
     throw new Error('https://sctapi.ftqq.com/SECRET.send boom')

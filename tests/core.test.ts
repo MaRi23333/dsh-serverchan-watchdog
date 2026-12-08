@@ -11,6 +11,23 @@ test('buildPushUrl: sctp SendKey', () => {
   assert.equal(buildPushUrl('sctp123tAbCdEf'), 'https://123.push.ft07.com/send/sctp123tAbCdEf.send')
 })
 
+test('buildPushUrl: max SendKey', () => {
+  assert.equal(
+    buildPushUrl('scx-10586-AbCdEfGhIjKlMnOpQrStUvWx'),
+    'https://10586.max.ft07.com/v1/send',
+  )
+})
+
+test('buildPushUrl: malformed max keys are rejected', () => {
+  // 24-character base62 suffix is required.
+  assert.equal(buildPushUrl('scx-10586-tooshort'), null)
+  assert.equal(buildPushUrl('scx-10586-AbCdEfGhIjKlMnOpQrStUvWxY'), null)
+  // Max keys are case-sensitive: an uppercase prefix is not a Max key.
+  assert.equal(buildPushUrl('SCX-10586-AbCdEfGhIjKlMnOpQrStUvWx'), null)
+  // A full URL cannot carry a Max key, so it must not be accepted either.
+  assert.equal(buildPushUrl('https://10586.max.ft07.com/v1/send'), null)
+})
+
 test('buildPushUrl: full URL passes through', () => {
   assert.equal(
     buildPushUrl('https://123.push.ft07.com/send/sctp123tX.send'),
