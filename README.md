@@ -109,7 +109,7 @@ dsh plugin --profile web add E:\path\to\dsh-serverchan-watchdog
 
 ### 2. 先让手机收到测试消息
 
-点击 **发送测试推送**，查看微信（Server酱 Turbo）或 Server酱³ App 是否收到「DSH ServerChan 配置测试」。测试使用已保存的设置，刚输入但未保存的 SendKey 或代理不会参与；暂停提醒时也可以发送测试。
+点击 **发送测试推送**，在该 SendKey 对应的接收渠道检查是否收到「DSH ServerChan 配置测试」。测试使用已保存的设置，刚输入但未保存的 SendKey 或代理不会参与；暂停提醒时也可以发送测试。
 
 收到这条消息说明推送通道可用。接下来用一次真实等待，确认插件能检测到需要你处理的提问。
 
@@ -137,11 +137,12 @@ dsh plugin --profile web add E:\path\to\dsh-serverchan-watchdog
 
 安装并启用后，在你使用的桌面客户端或 Web 界面中打开 DSH **设置 → Server酱推送小助手**。
 
-第一次使用 Server酱：先按[官方 SendKey 指南](https://sct.ftqq.com/docs/getting-started/sendkey/)开通 [Server酱 Turbo](https://sct.ftqq.com/)（通常推送到微信）或 [Server酱³](https://sc3.ft07.com/)（推送到独立 App），再把控制台给出的 SendKey 或完整推送地址填入下方设置。
+第一次使用 Server酱：先按[官方 SendKey 指南](https://sct.ftqq.com/docs/getting-started/sendkey/)开通 [Server酱 Turbo](https://sct.ftqq.com/)（通常推送到微信）或 [Server酱³](https://sc3.ft07.com/)（推送到独立 App），也可使用 [Server酱 Max](https://doc.max.ft07.com/api/send/)。在下方设置填入对应的凭据。
 
-- **推送地址 / SendKey**：支持经典 `SCT...`、Server酱³ `sctp...`，或控制台给出的官方完整 HTTPS 推送地址。
+- **推送地址 / SendKey**：支持经典 `SCT...`、Server酱³ `sctp...` 和 Server酱 Max `scx-...`。Turbo 和 Server酱³ 也可填官方完整 HTTPS 推送地址。
   - `SCT...` 对应 Server酱 Turbo，通常推送到微信。
   - `sctp...` 对应 Server酱³，推送到 Server酱³ App。
+  - `scx-...` 对应 Server酱 Max，请直接填写 SendKey。
 - **总开关**：保存后暂停或恢复提醒，无需重启。关闭期间已跟踪的等待项保留在队列中；已到期的等待每 5 分钟重新检查，重新打开后在下一次检查继续提醒。
 - **阈值**：默认 5 分钟；修改只影响之后新开始的等待。
 - **重复提醒间隔**：默认 0，即成功送达一次后不重复。

@@ -693,9 +693,11 @@ async function sendPush(
     } catch {
       return { ok: false, message: 'unexpected response body', outcome: 'terminal-failure' }
     }
-    // Max has no `code` field: a 200 carrying pushid/message_id is a success.
+    // Max reports the accepted message ID as a decimal string.
     if (bearer !== '') {
-      return parsed.pushid !== undefined || parsed.message_id !== undefined
+      const hasMessageId = [parsed.pushid, parsed.message_id]
+        .some(id => typeof id === 'string' && /^\d+$/.test(id))
+      return hasMessageId
         ? { ok: true, message: 'pushed', outcome: 'delivered' }
         : { ok: false, message: 'server code indicates failure', outcome: 'terminal-failure' }
     }

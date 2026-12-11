@@ -344,13 +344,24 @@ test('sendPush treats a 200 with a non-object body as a terminal failure', async
   }
 })
 
-test('sendPush treats a max 200 without pushid as failure', async () => {
-  const fetchStub = asFetch(async () => new Response(JSON.stringify({ code: 'invalid_key' }), { status: 200 }))
-  const result = await sendPush(
-    'https://10586.max.ft07.com/v1/send', '', 't', 'd', fetchStub, 'scx-10586-AbCdEfGhIjKlMnOpQrStUvWx',
-  )
-  assert.equal(result.ok, false)
-  assert.equal(result.outcome, 'terminal-failure')
+test('sendPush requires a valid message ID in a Max 200 response', async () => {
+  const responses = [
+    { payload: { code: 'invalid_key' }, outcome: 'terminal-failure' },
+    { payload: { pushid: null }, outcome: 'terminal-failure' },
+    { payload: { message_id: '' }, outcome: 'terminal-failure' },
+    { payload: { pushid: false, message_id: 401 }, outcome: 'terminal-failure' },
+    { payload: { message_id: 'invalid' }, outcome: 'terminal-failure' },
+    { payload: { pushid: '401' }, outcome: 'delivered' },
+    { payload: { message_id: '402' }, outcome: 'delivered' },
+  ]
+  for (const { payload, outcome } of responses) {
+    const fetchStub = asFetch(async () => new Response(JSON.stringify(payload), { status: 200 }))
+    const result = await sendPush(
+      'https://10586.max.ft07.com/v1/send', '', 't', 'd', fetchStub, 'scx-10586-AbCdEfGhIjKlMnOpQrStUvWx',
+    )
+    assert.equal(result.outcome, outcome, JSON.stringify(payload))
+    assert.equal(result.ok, outcome === 'delivered', JSON.stringify(payload))
+  }
 })
 
 test('sendPush reports failures without leaking the URL/key', async () => {

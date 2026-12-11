@@ -109,7 +109,7 @@ Enter the SendKey or full push URL under **Push channel**, turn on the master sw
 
 ### 2. Receive a test message on your phone
 
-Press **Send test push**, then check WeChat (ServerChan Turbo) or the ServerChan³ app for a message titled `DSH ServerChan 配置测试`. The test uses saved settings: a SendKey or proxy you have entered but not saved is not used. You can also send a test while alerts are paused.
+Press **Send test push**, then check the destination configured for that SendKey for a message titled `DSH ServerChan 配置测试`. The test uses saved settings: a SendKey or proxy you have entered but not saved is not used. You can also send a test while alerts are paused.
 
 Receiving this message confirms that the push channel works. Next, leave a real question unanswered to check that the plugin detects it.
 
@@ -137,11 +137,12 @@ Phone notifications cannot be used to answer questions or approve actions remote
 
 After installing and enabling the plugin, open DSH **Settings → ServerChan alerts** in the desktop client or Web interface you use.
 
-New to ServerChan? Follow the official [SendKey guide](https://sct.ftqq.com/docs/getting-started/sendkey/) and set up either [ServerChan Turbo](https://sct.ftqq.com/) (commonly delivered through WeChat) or [ServerChan³](https://sc3.ft07.com/) (the standalone app), then paste the console-provided SendKey or complete push URL below.
+New to ServerChan? Follow the official [SendKey guide](https://sct.ftqq.com/docs/getting-started/sendkey/) and set up [ServerChan Turbo](https://sct.ftqq.com/) (commonly delivered through WeChat) or [ServerChan³](https://sc3.ft07.com/) (the standalone app). You can also use [ServerChan Max](https://doc.max.ft07.com/api/send/). Enter the matching credential below.
 
-- **Push URL / SendKey** accepts a classic `SCT...` key, a ServerChan³ `sctp...` key, or the official complete HTTPS URL shown in the console.
+- **Push URL / SendKey** accepts classic `SCT...`, ServerChan³ `sctp...`, and ServerChan Max `scx-...` keys. Turbo and ServerChan³ also accept their official full HTTPS push URLs.
   - `SCT...` is ServerChan Turbo and commonly delivers through WeChat.
   - `sctp...` is ServerChan³ and delivers through the ServerChan³ app.
+  - For ServerChan Max, enter the `scx-...` SendKey directly.
 - **Master switch** pauses or resumes alerts after saving, without a restart. While off, tracked items stay in the queue. Overdue items are checked every five minutes and resume on the next check after re-enabling.
 - **Threshold** defaults to five minutes. Changes apply to interactions that start after the save.
 - **Repeat interval** defaults to zero: one successful alert only.

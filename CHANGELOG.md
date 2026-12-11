@@ -1,5 +1,10 @@
 # 更新记录 / Changelog
 
+## 0.3.0（2026-12-11）
+
+- 支持 Server酱 Max 的 `scx-` SendKey。保存后可在设置中发送测试推送。
+- Added support for ServerChan Max SendKeys starting with `scx-`. Save your key to send a test notification from Settings.
+
 ## 0.2.4（2026-11-24）
 
 - 明确桌面端首次推送验证，以及如何在装有 DSH 的电脑上打开通知链接。
