@@ -328,6 +328,22 @@ test('sendPush posts JSON with a Bearer header for a max SendKey', async () => {
   assert.equal(body.desp, '正文')
 })
 
+test('sendPush treats a 200 with a non-object body as a terminal failure', async () => {
+  for (const body of ['null', '"ok"', '[]']) {
+    const fetchStub = asFetch(async () => new Response(body, { status: 200 }))
+    // Both endpoints must reject it without throwing into the retry path.
+    for (const [url, credential] of [
+      ['https://sctapi.ftqq.com/K.send', ''],
+      ['https://10586.max.ft07.com/v1/send', 'scx-10586-AbCdEfGhIjKlMnOpQrStUvWx'],
+    ] as const) {
+      const result = await sendPush(url, '', 't', 'd', fetchStub, credential)
+      assert.equal(result.ok, false, `${body} @ ${url}`)
+      assert.equal(result.message, 'unexpected response body', `${body} @ ${url}`)
+      assert.equal(result.outcome, 'terminal-failure', `${body} @ ${url}`)
+    }
+  }
+})
+
 test('sendPush treats a max 200 without pushid as failure', async () => {
   const fetchStub = asFetch(async () => new Response(JSON.stringify({ code: 'invalid_key' }), { status: 200 }))
   const result = await sendPush(

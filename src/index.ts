@@ -684,7 +684,12 @@ async function sendPush(
     }
     let parsed: { code?: unknown; pushid?: unknown; message_id?: unknown }
     try {
-      parsed = JSON.parse(text) as typeof parsed
+      const value: unknown = JSON.parse(text)
+      // `null` and other non-objects parse successfully but would throw on the
+      // property reads below, which the outer handler would report as a
+      // retryable network failure; a malformed body is terminal instead.
+      if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new TypeError('not an object')
+      parsed = value as typeof parsed
     } catch {
       return { ok: false, message: 'unexpected response body', outcome: 'terminal-failure' }
     }
