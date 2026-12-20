@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import './env-isolation.ts'
-import { PendingTracker, buildPushUrl, describeExitPlanCall, describeQuestionCall, minutesValue, readSessionLog, recoverPending } from '../src/core.ts'
+import { PendingTracker, buildPushUrl, describeExitPlanCall, describeQuestionCall, hasValidTimedQuestions, isOutcomeUnknownRepairToolResult, isTimedAskHeaderEvent, isTimedPendingToolResult, minutesValue, readSessionLog, recoverPending, recoverSessionState, timedPendingCallId, toolResultCallId, userQuestionReplyCallId } from '../src/core.ts'
 
 test('buildPushUrl: classic SendKey', () => {
   assert.equal(buildPushUrl('SCTabc'), 'https://sctapi.ftqq.com/SCTabc.send')
@@ -676,4 +676,691 @@ test('readSessionLog prefers snapshotEvents (DSH 0.1.2+) and falls back to event
   assert.deepEqual(readSessionLog({ snapshotEvents: () => { throw new Error('boom') } }), [])
   assert.deepEqual(readSessionLog({}), [])
   assert.deepEqual(readSessionLog(null), [])
+})
+
+const timedPendingResult = (
+  callId: string,
+  options: {
+    sourceCallId?: string | null
+    toolCallId?: string | null
+    payloadCallId?: string | null
+    pending?: boolean
+    message?: Record<string, unknown>
+  } = {},
+): Record<string, unknown> => {
+  const payload: Record<string, unknown> = { pending: options.pending ?? true, message: '等待回答' }
+  const payloadCallId = options.payloadCallId === undefined ? callId : options.payloadCallId
+  if (payloadCallId !== null) payload.callId = payloadCallId
+  const message: Record<string, unknown> = {
+    content: [{ type: 'text', text: JSON.stringify(payload) }],
+    ...options.message,
+  }
+  const sourceCallId = options.sourceCallId === undefined ? callId : options.sourceCallId
+  if (sourceCallId !== null) message.source = { kind: 'tool', callId: sourceCallId }
+  const toolCallId = options.toolCallId === undefined ? null : options.toolCallId
+  if (toolCallId !== null) message.toolCallId = toolCallId
+  return { message }
+}
+
+test('toolResultCallId prefers message.source.callId and falls back to message.toolCallId', () => {
+  assert.equal(toolResultCallId({ message: { source: { kind: 'tool', callId: 'src-1' } } }), 'src-1')
+  assert.equal(
+    toolResultCallId({ message: { source: { kind: 'tool', callId: 'src-1' }, toolCallId: 'top-2' } }),
+    'src-1',
+  )
+  assert.equal(toolResultCallId({ message: { source: { kind: 'user', callId: 'nope' }, toolCallId: 'top-2' } }), 'top-2')
+  assert.equal(toolResultCallId({ message: { source: { kind: 'tool', callId: 123 }, toolCallId: 'top-2' } }), 'top-2')
+  assert.equal(toolResultCallId({ message: { toolCallId: 'top-2' } }), 'top-2')
+  assert.equal(toolResultCallId({ message: { source: { kind: 'tool', callId: 'src-1' }, toolCallId: '' } }), 'src-1')
+  assert.equal(toolResultCallId({ message: { toolCallId: '' } }), undefined)
+  assert.equal(toolResultCallId({ message: { toolCallId: 42 } }), undefined)
+  assert.equal(toolResultCallId({ message: {} }), undefined)
+  assert.equal(toolResultCallId({}), undefined)
+})
+
+test('isTimedPendingToolResult recognizes only non-error pending JSON results', () => {
+  assert.equal(isTimedPendingToolResult(timedPendingResult('c1')), true)
+  // No callId in the payload is still a pending acknowledgement.
+  assert.equal(isTimedPendingToolResult(timedPendingResult('c1', { payloadCallId: null })), true)
+  // The DSH 0.3 fallback toolCallId also identifies the result.
+  assert.equal(
+    isTimedPendingToolResult(timedPendingResult('c1', { sourceCallId: null, toolCallId: 'c1' })),
+    true,
+  )
+  // The text block is found after a non-text block.
+  assert.equal(isTimedPendingToolResult({
+    message: {
+      source: { kind: 'tool', callId: 'c1' },
+      content: [
+        { type: 'image', text: 'ignored' },
+        { type: 'text', text: JSON.stringify({ pending: true, callId: 'c1' }) },
+      ],
+    },
+  }), true)
+
+  // Normal answers JSON is not a timed acknowledgement.
+  assert.equal(isTimedPendingToolResult({
+    message: {
+      source: { kind: 'tool', callId: 'c1' },
+      content: [{ type: 'text', text: JSON.stringify({ answers: { q1: 'yes' } }) }],
+    },
+  }), false)
+  assert.equal(isTimedPendingToolResult(timedPendingResult('c1', { pending: false })), false)
+  // Error and cancellation shapes always close the question.
+  assert.equal(isTimedPendingToolResult({ ...timedPendingResult('c1'), error: { code: 'cancelled' } }), false)
+  assert.equal(isTimedPendingToolResult(timedPendingResult('c1', { message: { isError: true } })), false)
+  // Result/source or toolCallId callId must agree with the payload callId.
+  assert.equal(isTimedPendingToolResult(timedPendingResult('c1', { sourceCallId: 'other' })), false)
+  assert.equal(
+    isTimedPendingToolResult(timedPendingResult('c1', { sourceCallId: null, toolCallId: 'other' })),
+    false,
+  )
+  assert.equal(isTimedPendingToolResult(timedPendingResult('c1', { payloadCallId: '' })), false)
+  assert.equal(isTimedPendingToolResult(timedPendingResult('c1', { payloadCallId: null })), true)
+  assert.equal(
+    isTimedPendingToolResult({
+      message: {
+        source: { kind: 'tool', callId: 'c1' },
+        content: [{ type: 'text', text: JSON.stringify({ pending: true, callId: 7 }) }],
+      },
+    }),
+    false,
+  )
+  // A payload without callId does not require a result callId.
+  assert.equal(
+    isTimedPendingToolResult({
+      message: { content: [{ type: 'text', text: JSON.stringify({ pending: true }) }] },
+    }),
+    true,
+  )
+
+  // Malformed JSON, non-object JSON, missing text, and non-text blocks are not pending acks.
+  assert.equal(isTimedPendingToolResult({
+    message: { content: [{ type: 'text', text: 'not json' }] },
+  }), false)
+  for (const text of ['null', '[]', '"ok"', '42']) {
+    assert.equal(isTimedPendingToolResult({
+      message: { content: [{ type: 'text', text }] },
+    }), false, text)
+  }
+  assert.equal(isTimedPendingToolResult({ message: { content: [{ type: 'text', text: 123 }] } }), false)
+  assert.equal(isTimedPendingToolResult({ message: { content: [] } }), false)
+  assert.equal(isTimedPendingToolResult({ message: { content: 'not-array' } }), false)
+  assert.equal(isTimedPendingToolResult({ message: {} }), false)
+  // Only the first matching text block is parsed.
+  assert.equal(isTimedPendingToolResult({
+    message: {
+      content: [
+        { type: 'text', text: 'broken' },
+        { type: 'text', text: JSON.stringify({ pending: true, callId: 'c1' }) },
+      ],
+    },
+  }), false)
+})
+
+test('userQuestionReplyCallId accepts only user-question-reply answered/cancelled/unspecified outcomes', () => {
+  for (const outcome of ['answered', 'cancelled', undefined]) {
+    const source: Record<string, unknown> = { kind: 'user-question-reply', callId: 'c1' }
+    if (outcome !== undefined) source.outcome = outcome
+    assert.equal(userQuestionReplyCallId({ source }), 'c1', String(outcome))
+  }
+  assert.equal(userQuestionReplyCallId({ source: { kind: 'user-question-reply', callId: 'c1', outcome: 'timeout' } }), undefined)
+  assert.equal(userQuestionReplyCallId({ source: { kind: 'user-question-reply', callId: 'c1', outcome: 'answered', extra: true } }), 'c1')
+  assert.equal(userQuestionReplyCallId({ source: { kind: 'user', callId: 'c1', outcome: 'answered' } }), undefined)
+  assert.equal(userQuestionReplyCallId({ source: { kind: 'user-question-reply', callId: '' } }), undefined)
+  assert.equal(userQuestionReplyCallId({ source: { kind: 'user-question-reply', callId: 1 } }), undefined)
+  assert.equal(userQuestionReplyCallId({ source: { callId: 'c1' } }), undefined)
+  assert.equal(userQuestionReplyCallId({ source: null }), undefined)
+  assert.equal(userQuestionReplyCallId({ source: [] }), undefined)
+  assert.equal(userQuestionReplyCallId({ source: 'x' }), undefined)
+  assert.equal(userQuestionReplyCallId({}), undefined)
+})
+
+const askEvent = (callId: string, time: number) => ({
+  type: 'tool/call',
+  time,
+  data: {
+    callId,
+    name: 'ask_user_question',
+    arguments: JSON.stringify({ questions: [{ id: callId, question: callId }] }),
+  },
+})
+
+const timedResultEvent = (callId: string, time: number, payloadCallId: string | null = callId) => ({
+  type: 'tool/result',
+  time,
+  data: timedPendingResult(callId, { payloadCallId }),
+})
+
+const userReplyEvent = (callId: string, time: number, outcome?: string) => ({
+  type: 'user/message',
+  time,
+  data: {
+    source: {
+      kind: 'user-question-reply',
+      callId,
+      ...(outcome === undefined ? {} : { outcome }),
+    },
+  },
+})
+
+test('recoverPending keeps a timed pending question open until user-question-reply closes it', () => {
+  for (const outcome of ['answered', 'cancelled', undefined]) {
+    const open = recoverPending([
+      askEvent('A', 1),
+      timedResultEvent('A', 2),
+      askEvent('B', 3),
+    ], 's1')
+    assert.deepEqual(open.map(seed => seed.id), ['q:A', 'q:B'], String(outcome))
+    const closed = recoverPending([
+      askEvent('A', 1),
+      timedResultEvent('A', 2),
+      askEvent('B', 3),
+      userReplyEvent('A', 4, outcome),
+    ], 's1')
+    assert.deepEqual(closed.map(seed => seed.id), ['q:B'], String(outcome))
+  }
+  // A reply for an unknown or malformed message leaves the open seed alone.
+  assert.deepEqual(
+    recoverPending([
+      askEvent('A', 1),
+      timedResultEvent('A', 2),
+      { type: 'user/message', time: 3, data: { source: { kind: 'user-question-reply', callId: 'A', outcome: 'timeout' } } },
+      { type: 'user/message', time: 4, data: { source: { kind: 'user', callId: 'A' } } },
+      { type: 'user/message', time: 5, data: {} },
+    ], 's1').map(seed => seed.id),
+    ['q:A'],
+  )
+  // Payload-only callId is still enough to continue and close the question.
+  assert.deepEqual(
+    recoverPending([
+      askEvent('A', 1),
+      { type: 'tool/result', time: 2, data: timedPendingResult('A', { sourceCallId: null, payloadCallId: 'A' }) },
+      userReplyEvent('A', 3, 'answered'),
+    ], 's1'),
+    [],
+  )
+})
+
+test('recoverPending skips continued timed questions for anonymous results without blocking other closes', () => {
+  const anonymous = (time: number) => ({ type: 'tool/result', time, data: { message: {} } })
+  // A lone timed question survives an anonymous result.
+  assert.deepEqual(
+    recoverPending([askEvent('A', 1), timedResultEvent('A', 2), anonymous(3)], 's1').map(seed => seed.id),
+    ['q:A'],
+  )
+  // An anonymous result takes the next non-continued question, not timed A.
+  assert.deepEqual(
+    recoverPending([
+      askEvent('A', 1),
+      timedResultEvent('A', 2),
+      askEvent('B', 3),
+      anonymous(4),
+    ], 's1').map(seed => seed.id),
+    ['q:A'],
+  )
+  // A timed question later in the FIFO does not shield an earlier ordinary one.
+  assert.deepEqual(
+    recoverPending([
+      askEvent('A', 1),
+      askEvent('B', 2),
+      timedResultEvent('B', 3),
+      anonymous(4),
+    ], 's1').map(seed => seed.id),
+    ['q:B'],
+  )
+  // Error/cancelled and normal identified results close the timed question.
+  for (const result of [
+    { message: { source: { kind: 'tool', callId: 'A' }, isError: true, content: [{ type: 'text', text: JSON.stringify({ pending: true, callId: 'A' }) }] } },
+    { message: { source: { kind: 'tool', callId: 'A' }, content: [{ type: 'text', text: JSON.stringify({ answers: { q: 'yes' } }) }] } },
+    { message: { source: { kind: 'tool', callId: 'A' }, content: [{ type: 'text', text: 'not json' }] } },
+  ]) {
+    assert.deepEqual(
+      recoverPending([
+        askEvent('A', 1),
+        timedResultEvent('A', 2),
+        { type: 'tool/result', time: 3, data: result },
+      ], 's1'),
+      [],
+    )
+  }
+  // data.error closes a pending-looking result as well.
+  assert.deepEqual(
+    recoverPending([
+      askEvent('A', 1),
+      timedResultEvent('A', 2),
+      {
+        type: 'tool/result',
+        time: 3,
+        data: { ...timedResultEvent('A', 3).data, error: { code: 'cancelled' } },
+      },
+    ], 's1'),
+    [],
+  )
+  // Legacy blocking mode: an ordinary identified result closes immediately.
+  assert.deepEqual(
+    recoverPending([
+      askEvent('A', 1),
+      { type: 'tool/result', time: 2, data: { message: { source: { kind: 'tool', callId: 'A' } } } },
+    ], 's1'),
+    [],
+  )
+})
+
+test('empty source.callId is treated as anonymous and falls back to message.toolCallId', () => {
+  assert.equal(toolResultCallId({ message: { source: { kind: 'tool', callId: '' } } }), undefined)
+  assert.equal(
+    toolResultCallId({ message: { source: { kind: 'tool', callId: '' }, toolCallId: 'c1' } }),
+    'c1',
+  )
+  assert.equal(
+    toolResultCallId({ message: { source: { kind: 'tool', callId: '' }, toolCallId: '' } }),
+    undefined,
+  )
+  const payloadWithCallId = { pending: true, callId: 'c1', message: '等待回答' }
+  // Empty source callId with no toolCallId is anonymous: the payload callId is not contradicted.
+  assert.equal(isTimedPendingToolResult({
+    message: {
+      source: { kind: 'tool', callId: '' },
+      content: [{ type: 'text', text: JSON.stringify(payloadWithCallId) }],
+    },
+  }), true)
+  // Empty source callId falls back to toolCallId and matches the payload callId.
+  assert.equal(isTimedPendingToolResult({
+    message: {
+      source: { kind: 'tool', callId: '' },
+      toolCallId: 'c1',
+      content: [{ type: 'text', text: JSON.stringify(payloadWithCallId) }],
+    },
+  }), true)
+  // A mismatching toolCallId still rejects the pending result.
+  assert.equal(isTimedPendingToolResult({
+    message: {
+      source: { kind: 'tool', callId: '' },
+      toolCallId: 'c2',
+      content: [{ type: 'text', text: JSON.stringify(payloadWithCallId) }],
+    },
+  }), false)
+  // Without a payload callId there is no contradiction with the toolCallId.
+  assert.equal(isTimedPendingToolResult({
+    message: {
+      source: { kind: 'tool', callId: '' },
+      toolCallId: 'c2',
+      content: [{ type: 'text', text: JSON.stringify({ pending: true }) }],
+    },
+  }), true)
+})
+
+test('timedPendingCallId resolves result ids and falls back to payload callId', () => {
+  assert.equal(timedPendingCallId(timedPendingResult('c1')), 'c1')
+  assert.equal(
+    timedPendingCallId(timedPendingResult('c1', { sourceCallId: '', toolCallId: 'c1' })),
+    'c1',
+  )
+  assert.equal(
+    timedPendingCallId(timedPendingResult('payload-1', { sourceCallId: null, toolCallId: null, payloadCallId: 'payload-1' })),
+    'payload-1',
+  )
+  assert.equal(
+    timedPendingCallId(timedPendingResult('payload-1', { sourceCallId: '', toolCallId: null, payloadCallId: 'payload-1' })),
+    'payload-1',
+  )
+  assert.equal(
+    timedPendingCallId(timedPendingResult('c1', { sourceCallId: '', toolCallId: 'c1', payloadCallId: 'c1' })),
+    'c1',
+  )
+  assert.equal(
+    timedPendingCallId(timedPendingResult('c1', { sourceCallId: null, toolCallId: null, payloadCallId: null })),
+    undefined,
+  )
+  assert.equal(
+    timedPendingCallId(timedPendingResult('c1', { pending: false })),
+    undefined,
+  )
+  assert.equal(timedPendingCallId({ ...timedPendingResult('c1'), error: { code: 'cancelled' } }), undefined)
+  assert.equal(timedPendingCallId(timedPendingResult('c1', { message: { isError: true } })), undefined)
+  assert.equal(timedPendingCallId(timedPendingResult('c1', { sourceCallId: 'other' })), undefined)
+})
+
+test('recoverPending marks only continued timed questions with continued true', () => {
+  const seeds = recoverPending([
+    askEvent('A', 1),
+    timedResultEvent('A', 2),
+    askEvent('B', 3),
+    { type: 'approval/asked', time: 4, data: { id: 'ap', toolName: 'bash', reason: '跑' } },
+  ], 's1')
+  assert.deepEqual(seeds.map(seed => seed.id), ['q:A', 'q:B', 'a:ap'])
+  assert.equal(seeds[0]?.continued, true)
+  assert.equal(Object.hasOwn(seeds[0] ?? {}, 'continued'), true)
+  assert.equal(Object.hasOwn(seeds[1] ?? {}, 'continued'), false)
+  assert.equal(Object.hasOwn(seeds[2] ?? {}, 'continued'), false)
+
+  const payloadOnly = recoverPending([
+    askEvent('P', 1),
+    { type: 'tool/result', time: 2, data: timedPendingResult('P', { sourceCallId: null, toolCallId: null, payloadCallId: 'P' }) },
+  ], 's1')
+  assert.deepEqual(payloadOnly.map(seed => seed.id), ['q:P'])
+  assert.equal(payloadOnly[0]?.continued, true)
+
+  // Closing a continued question removes the seed entirely.
+  assert.deepEqual(recoverPending([
+    askEvent('A', 1),
+    timedResultEvent('A', 2),
+    userReplyEvent('A', 3, 'answered'),
+  ], 's1'), [])
+})
+
+const timedHeaderEvent = (time: number) => ({
+  type: 'request/header',
+  time,
+  data: {
+    header: {
+      tools: [
+        { name: 'read_file', parameters: { properties: { path: { type: 'string' } } } },
+        {
+          name: 'ask_user_question',
+          parameters: { properties: { questions: { type: 'array' }, timeout: { type: 'number' } } },
+        },
+      ],
+    },
+  },
+})
+
+const legacyHeaderEvent = (time: number) => ({
+  type: 'request/header',
+  time,
+  data: {
+    header: {
+      tools: [
+        { name: 'ask_user_question', parameters: { properties: { questions: { type: 'array' } } } },
+      ],
+    },
+  },
+})
+
+const outcomeUnknownResult = (
+  callId: string | undefined,
+  options: {
+    code?: unknown
+    name?: unknown
+    isError?: unknown
+    sourceCallId?: string | null
+    toolCallId?: string | null
+  } = {},
+): Record<string, unknown> => {
+  const message: Record<string, unknown> = {
+    isError: options.isError === undefined ? true : options.isError,
+  }
+  const sourceCallId = options.sourceCallId === undefined ? callId : options.sourceCallId
+  if (sourceCallId !== null && sourceCallId !== undefined) {
+    message.source = { kind: 'tool', callId: sourceCallId }
+  }
+  const toolCallId = options.toolCallId === undefined ? null : options.toolCallId
+  if (toolCallId !== null) message.toolCallId = toolCallId
+  return {
+    error: {
+      name: options.name === undefined ? 'ToolOutcomeUnknownError' : options.name,
+      code: options.code === undefined ? 'TOOL_OUTCOME_UNKNOWN' : options.code,
+    },
+    message,
+  }
+}
+
+test('isTimedAskHeaderEvent recognizes only an own timeout property on ask_user_question', () => {
+  assert.equal(isTimedAskHeaderEvent(timedHeaderEvent(1).data), true)
+  assert.equal(isTimedAskHeaderEvent(legacyHeaderEvent(1).data), false)
+  assert.equal(isTimedAskHeaderEvent({ header: { tools: [] } }), false)
+  assert.equal(isTimedAskHeaderEvent({
+    header: { tools: [{ name: 'ask_user_question', parameters: { properties: { timeout: {} } } }] },
+  }), true)
+  // `timeout` only on the prototype chain is not an own property.
+  const inherited = Object.create({ timeout: { type: 'number' } }) as Record<string, unknown>
+  assert.equal(isTimedAskHeaderEvent({
+    header: { tools: [{ name: 'ask_user_question', parameters: { properties: inherited } }] },
+  }), false)
+  // Legacy headers with a `toString` property are not polluted into timed.
+  assert.equal(isTimedAskHeaderEvent({
+    header: {
+      tools: [{
+        name: 'ask_user_question',
+        parameters: { properties: { toString: { timeout: true } } },
+      }],
+    },
+  }), false)
+  // Malformed shapes are rejected without throwing.
+  assert.equal(isTimedAskHeaderEvent({}), false)
+  assert.equal(isTimedAskHeaderEvent({ header: null }), false)
+  assert.equal(isTimedAskHeaderEvent({ header: [] }), false)
+  assert.equal(isTimedAskHeaderEvent({ header: { tools: 'nope' } }), false)
+  assert.equal(isTimedAskHeaderEvent({
+    header: { tools: [null, 'ask_user_question', 4, { name: 'ask_user_question' }] },
+  }), false)
+  assert.equal(isTimedAskHeaderEvent({
+    header: { tools: [{ name: 'ask_user_question', parameters: null }] },
+  }), false)
+  assert.equal(isTimedAskHeaderEvent({
+    header: { tools: [{ name: 'ask_user_question', parameters: { properties: [] } }] },
+  }), false)
+})
+
+test('hasValidTimedQuestions validates every question before crash repair can keep it open', () => {
+  const valid = { id: 'first', question: 'Continue?', header: 'Choose', multi_select: false,
+    options: [{ label: 'Yes', description: 'Continue', extra: true }], extra: true }
+  assert.equal(hasValidTimedQuestions(JSON.stringify({ questions: [valid, { id: 'second', question: 'Ready?' }] })), true)
+  for (const payload of [
+    null, [], {}, { questions: [] }, { questions: [{}] }, { questions: [{ question: 'Missing id' }] },
+    { questions: [valid, {}] }, { questions: [valid, []] }, { questions: [{ ...valid, id: 1 }] },
+    { questions: [{ ...valid, question: null }] }, { questions: [{ ...valid, header: null }] },
+    { questions: [{ ...valid, multi_select: 'false' }] }, { questions: [{ ...valid, options: {} }] },
+    { questions: [{ ...valid, options: [{ label: 1 }] }] },
+    { questions: [{ ...valid, options: [{ label: 'Yes', description: null }] }] },
+  ]) {
+    assert.equal(hasValidTimedQuestions(JSON.stringify(payload)), false, JSON.stringify(payload))
+  }
+  assert.equal(hasValidTimedQuestions('not JSON'), false)
+})
+
+test('isOutcomeUnknownRepairToolResult accepts only exact crash-repair shapes with agreeing ids', () => {
+  assert.equal(isOutcomeUnknownRepairToolResult(outcomeUnknownResult('A')), true)
+  assert.equal(
+    isOutcomeUnknownRepairToolResult(outcomeUnknownResult('A', { toolCallId: 'A' })),
+    true,
+  )
+  assert.equal(
+    isOutcomeUnknownRepairToolResult(outcomeUnknownResult('A', { toolCallId: 'B' })),
+    false,
+  )
+  assert.equal(
+    isOutcomeUnknownRepairToolResult(outcomeUnknownResult(undefined, { toolCallId: 'A' })),
+    true,
+  )
+  assert.equal(isOutcomeUnknownRepairToolResult(outcomeUnknownResult('A', { code: 'TOOL_NOT_STARTED' })), false)
+  assert.equal(isOutcomeUnknownRepairToolResult(outcomeUnknownResult('A', { name: 'OtherError' })), false)
+  assert.equal(isOutcomeUnknownRepairToolResult(outcomeUnknownResult('A', { isError: false })), false)
+  assert.equal(isOutcomeUnknownRepairToolResult(outcomeUnknownResult('A', { isError: 'true' })), false)
+  // Missing call identity.
+  assert.equal(isOutcomeUnknownRepairToolResult(outcomeUnknownResult(undefined)), false)
+  assert.equal(isOutcomeUnknownRepairToolResult(outcomeUnknownResult('')), false)
+  assert.equal(
+    isOutcomeUnknownRepairToolResult(outcomeUnknownResult('A', { sourceCallId: '', toolCallId: '' })),
+    false,
+  )
+  // Mismatched source/toolCallId when both are non-empty.
+  assert.equal(
+    isOutcomeUnknownRepairToolResult(outcomeUnknownResult('A', { sourceCallId: 'A', toolCallId: 'other' })),
+    false,
+  )
+  // Malformed outer shapes.
+  assert.equal(isOutcomeUnknownRepairToolResult({}), false)
+  assert.equal(isOutcomeUnknownRepairToolResult({ error: null, message: { isError: true } }), false)
+  assert.equal(isOutcomeUnknownRepairToolResult({ error: [], message: { isError: true } }), false)
+  assert.equal(
+    isOutcomeUnknownRepairToolResult({
+      error: { name: 'ToolOutcomeUnknownError', code: 'TOOL_OUTCOME_UNKNOWN' },
+      message: null,
+    }),
+    false,
+  )
+  assert.equal(
+    isOutcomeUnknownRepairToolResult({
+      error: { name: 'ToolOutcomeUnknownError', code: 'TOOL_OUTCOME_UNKNOWN' },
+      message: [],
+    }),
+    false,
+  )
+})
+
+test('recoverPending keeps a timed ask open across a TOOL_OUTCOME_UNKNOWN repair', () => {
+  const events = [
+    timedHeaderEvent(1),
+    askEvent('A', 2),
+    { type: 'tool/result', time: 3, data: outcomeUnknownResult('A') },
+  ]
+  const seeds = recoverPending(events, 's1')
+  assert.deepEqual(seeds.map(seed => seed.id), ['q:A'])
+  assert.equal(seeds[0]?.continued, true)
+  assert.equal(seeds[0]?.kind, 'question')
+  for (const outcome of ['answered', 'cancelled']) {
+    assert.deepEqual(
+      recoverPending([...events, userReplyEvent('A', 4, outcome)], 's1'),
+      [],
+      outcome,
+    )
+  }
+
+  const state = recoverSessionState(events, 's1')
+  assert.equal(state.timedAskSchema, true)
+  assert.deepEqual([...state.timedAskCallIds], ['A'])
+  assert.deepEqual(state.seeds.map(seed => seed.id), ['q:A'])
+  assert.equal(state.seeds[0]?.continued, true)
+
+  // A timed ask closed by a normal result drops out of timedAskCallIds.
+  const closed = recoverSessionState([
+    timedHeaderEvent(1),
+    askEvent('A', 2),
+    {
+      type: 'tool/result',
+      time: 3,
+      data: { message: { source: { kind: 'tool', callId: 'A' }, content: [{ type: 'text', text: '{"answers":{}}' }] } },
+    },
+    legacyHeaderEvent(4),
+  ], 's1')
+  assert.equal(closed.timedAskSchema, false)
+  assert.deepEqual([...closed.timedAskCallIds], [])
+  assert.deepEqual(closed.seeds, [])
+})
+
+test('recoverPending closes TOOL_OUTCOME_UNKNOWN repairs outside timed ordinary asks', () => {
+  // Legacy mode has no timed header.
+  assert.deepEqual(recoverPending([
+    askEvent('A', 1),
+    { type: 'tool/result', time: 2, data: outcomeUnknownResult('A') },
+  ], 's1'), [])
+
+  // Timed ask A stays continued while a new ask B after switching back to
+  // legacy closes on its repair.
+  const switched = recoverPending([
+    timedHeaderEvent(1),
+    askEvent('A', 2),
+    { type: 'tool/result', time: 3, data: outcomeUnknownResult('A') },
+    legacyHeaderEvent(4),
+    askEvent('B', 5),
+    { type: 'tool/result', time: 6, data: outcomeUnknownResult('B') },
+  ], 's1')
+  assert.deepEqual(switched.map(seed => seed.id), ['q:A'])
+  assert.equal(switched[0]?.continued, true)
+
+  // exit_plan_mode and a plan-review ask under the timed schema close normally.
+  const exitPlanEvent = {
+    type: 'tool/call',
+    time: 2,
+    data: { callId: 'P1', name: 'exit_plan_mode', arguments: JSON.stringify({ plan: '# 计划' }) },
+  }
+  const planReviewAsk = {
+    type: 'tool/call',
+    time: 3,
+    data: {
+      callId: 'P2',
+      name: 'ask_user_question',
+      arguments: JSON.stringify({ questions: [{ id: 'plan', question: '审查计划', intent: { kind: 'plan-review' } }] }),
+    },
+  }
+  assert.deepEqual(recoverPending([
+    timedHeaderEvent(1),
+    exitPlanEvent,
+    { type: 'tool/result', time: 4, data: outcomeUnknownResult('P1') },
+  ], 's1'), [])
+  assert.deepEqual(recoverPending([
+    timedHeaderEvent(1),
+    planReviewAsk,
+    { type: 'tool/result', time: 4, data: outcomeUnknownResult('P2') },
+  ], 's1'), [])
+
+  // TOOL_NOT_STARTED, ordinary errors, and cancellations close a timed ask.
+  for (const repair of [
+    outcomeUnknownResult('A', { code: 'TOOL_NOT_STARTED' }),
+    { message: { isError: true, source: { kind: 'tool', callId: 'A' } } },
+    { message: { source: { kind: 'tool', callId: 'A' } }, error: { name: 'AbortError', code: 'ABORTED' } },
+  ]) {
+    assert.deepEqual(recoverPending([
+      timedHeaderEvent(1),
+      askEvent('A', 2),
+      { type: 'tool/result', time: 3, data: repair },
+    ], 's1'), [])
+  }
+
+  // Untracked call: a repair for a callId whose call was never seen closes or
+  // continues nothing; the later timed call still owns its own repair.
+  const untracked = recoverPending([
+    timedHeaderEvent(1),
+    askEvent('A', 2),
+    { type: 'tool/result', time: 3, data: outcomeUnknownResult('missing') },
+    askEvent('B', 4),
+    { type: 'tool/result', time: 5, data: outcomeUnknownResult('B') },
+  ], 's1')
+  assert.deepEqual(untracked.map(seed => seed.id), ['q:A', 'q:B'])
+  assert.equal(Object.hasOwn(untracked[0] ?? {}, 'continued'), false)
+  assert.equal(untracked[1]?.continued, true)
+})
+
+test('recoverPending closes crash repairs for malformed or PTC asks even under the timed schema', () => {
+  const valid = { id: 'first', question: 'Continue?' }
+  for (const questions of [[{}], [{ question: 'Missing id' }], [valid, { id: 'second' }]]) {
+    const call = askEvent('A', 2)
+    call.data.arguments = JSON.stringify({ questions })
+    const state = recoverSessionState([
+      timedHeaderEvent(1), call,
+      { type: 'tool/result', time: 3, data: outcomeUnknownResult('A') },
+    ], 's1')
+    assert.deepEqual(state.seeds, [])
+    assert.deepEqual([...state.timedAskCallIds], [])
+  }
+  // PTC dispatches are not native tool/calls, even when their arguments are valid.
+  assert.deepEqual(recoverPending([
+    timedHeaderEvent(1),
+    { ...askEvent('A', 2), type: 'tool/ptc-dispatch' },
+    { type: 'tool/result', time: 3, data: outcomeUnknownResult('A') },
+  ], 's1'), [])
+})
+
+test('recoverPending keeps a repaired timed ask protected across a replayed call and anonymous results', () => {
+  const anonymous = (time: number) => ({ type: 'tool/result', time, data: { message: {} } })
+  const base = [
+    timedHeaderEvent(1),
+    askEvent('A', 2),
+    { type: 'tool/result', time: 3, data: outcomeUnknownResult('A') },
+    askEvent('A', 4),
+  ]
+  const afterFirstAnonymous = recoverPending([...base, anonymous(5)], 's1')
+  assert.deepEqual(afterFirstAnonymous.map(seed => seed.id), ['q:A'])
+  assert.equal(afterFirstAnonymous[0]?.continued, true)
+  // A later non-continued question is still consumed by the next anonymous result.
+  const withSecond = recoverPending([
+    ...base,
+    askEvent('B', 6),
+    anonymous(7),
+    anonymous(8),
+  ], 's1')
+  assert.deepEqual(withSecond.map(seed => seed.id), ['q:A'])
+  assert.equal(withSecond[0]?.continued, true)
 })

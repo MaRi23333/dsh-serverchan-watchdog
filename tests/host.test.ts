@@ -3,14 +3,15 @@
  * validation, clear semantics), loopback/CSRF guards, and the ServerChan
  * pusher (form-urlencoded request, success/code checks, failure redaction).
  */
-import { test } from 'node:test'
+import { mock, test } from 'node:test'
 import assert from 'node:assert/strict'
 import './env-isolation.ts'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { Readable } from 'node:stream'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { getGlobalDispatcher, MockAgent } from 'undici'
 import { apply, StoreError, SettingsStore, guardLoopback, guardWrite, pushDesp, sendPush, type Config, type EffectiveSettings } from '../src/index.ts'
 import { postPendingAction } from '../src/client/api.ts'
 
@@ -585,31 +586,46 @@ test('sendPush classifies upstream 5xx as retryable but rate limits as terminal'
 
 type RouteHandler = (req: IncomingMessage, res: ServerResponse) => Promise<void>
 
+interface RegisteredRoute {
+  kind?: unknown
+  path: string
+  auth?: unknown
+  handler: RouteHandler
+}
+
 interface HostMount {
   routes: Map<string, RouteHandler>
+  registrations: RegisteredRoute[]
+  warnings: string[]
   emit: (name: string, ...args: unknown[]) => void
   cleanup: () => void
 }
 
-function mountHost(stateDir: string): HostMount {
+function mountHost(stateDir: string, options: { sessions?: { list(): unknown[] } } = {}): HostMount {
   const routes = new Map<string, RouteHandler>()
+  const registrations: RegisteredRoute[] = []
+  const warnings: string[] = []
   const listeners = new Map<string, Array<(...args: unknown[]) => void>>()
   const cleanups: Array<() => void> = []
   const ctx = {
-    logger: () => ({ info() {}, warn() {} }),
+    logger: () => ({
+      info() {},
+      warn(...args: unknown[]) { warnings.push(args.map(String).join(' ')) },
+    }),
     on(name: string, fn: (...args: unknown[]) => void) {
       const list = listeners.get(name) ?? []
       list.push(fn)
       listeners.set(name, list)
     },
-    get() { return undefined },
+    get(name: string) { return name === 'sessions' ? options.sessions : undefined },
     effect(callback: () => void | (() => void)) {
       const cleanup = callback()
       if (typeof cleanup === 'function') cleanups.push(cleanup)
     },
     inject(_services: string[], callback: (context: unknown) => void) { callback(ctx) },
     webServer: {
-      register(route: { path: string, handler: RouteHandler }) {
+      register(route: RegisteredRoute) {
+        registrations.push(route)
         routes.set(route.path, route.handler)
         return () => { routes.delete(route.path) }
       },
@@ -618,6 +634,8 @@ function mountHost(stateDir: string): HostMount {
   apply(ctx as unknown as Parameters<typeof apply>[0], { stateDir })
   return {
     routes,
+    registrations,
+    warnings,
     emit(name, ...args) {
       for (const fn of listeners.get(name) ?? []) fn(...args)
     },
@@ -1518,6 +1536,1188 @@ test('the ignore route rejects bad ids, unknown rows, and non-loopback peers', a
     assert.equal(method.status, 405)
   } finally {
     mount.cleanup()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+const flushImmediates = async (rounds = 20): Promise<void> => {
+  for (let index = 0; index < rounds; index += 1) {
+    await new Promise(resolve => setImmediate(resolve))
+  }
+}
+
+const waitForImmediates = async (predicate: () => boolean, rounds = 200): Promise<void> => {
+  for (let index = 0; index < rounds && !predicate(); index += 1) {
+    await new Promise(resolve => setImmediate(resolve))
+  }
+}
+
+const waitForDelayed = async (predicate: () => boolean, rounds = 300): Promise<void> => {
+  for (let index = 0; index < rounds && !predicate(); index += 1) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+}
+
+const timedPendingData = (callId: string): Record<string, unknown> => ({
+  message: {
+    source: { kind: 'tool', callId },
+    content: [{
+      type: 'text',
+      text: JSON.stringify({ pending: true, callId, message: '问题仍等待回答' }),
+    }],
+  },
+})
+
+const userQuestionReply = (callId: string, outcome?: string): Record<string, unknown> => ({
+  type: 'user/message',
+  data: {
+    source: {
+      kind: 'user-question-reply',
+      callId,
+      ...(outcome === undefined ? {} : { outcome }),
+    },
+  },
+})
+
+const timedHeaderEvent = (): Record<string, unknown> => ({
+  type: 'request/header',
+  data: {
+    header: {
+      tools: [
+        { name: 'read_file', parameters: { properties: { path: { type: 'string' } } } },
+        {
+          name: 'ask_user_question',
+          parameters: { properties: { questions: { type: 'array' }, timeout: { type: 'number' } } },
+        },
+      ],
+    },
+  },
+})
+
+const legacyHeaderEvent = (): Record<string, unknown> => ({
+  type: 'request/header',
+  data: {
+    header: {
+      tools: [
+        { name: 'ask_user_question', parameters: { properties: { questions: { type: 'array' } } } },
+      ],
+    },
+  },
+})
+
+const askCallEvent = (
+  callId: string,
+  options: { name?: string; questions?: unknown[] } = {},
+): Record<string, unknown> => ({
+  type: 'tool/call',
+  data: {
+    callId,
+    name: options.name ?? 'ask_user_question',
+    arguments: options.name === 'exit_plan_mode'
+      ? JSON.stringify({ plan: `计划 ${callId}` })
+      : JSON.stringify({ questions: options.questions ?? [{ id: callId, question: callId }] }),
+  },
+})
+
+const outcomeUnknownRepairData = (
+  callId: string,
+  options: {
+    code?: unknown
+    name?: unknown
+    isError?: unknown
+    sourceCallId?: string | null
+    toolCallId?: string | null
+  } = {},
+): Record<string, unknown> => {
+  const message: Record<string, unknown> = {
+    isError: options.isError === undefined ? true : options.isError,
+  }
+  const sourceCallId = options.sourceCallId === undefined ? callId : options.sourceCallId
+  if (sourceCallId !== null) message.source = { kind: 'tool', callId: sourceCallId }
+  const toolCallId = options.toolCallId === undefined ? null : options.toolCallId
+  if (toolCallId !== null) message.toolCallId = toolCallId
+  return {
+    error: {
+      name: options.name === undefined ? 'ToolOutcomeUnknownError' : options.name,
+      code: options.code === undefined ? 'TOOL_OUTCOME_UNKNOWN' : options.code,
+    },
+    message,
+  }
+}
+
+test('all watchdog routes declare auth required and keep loopback and write guards', async () => {
+  const dir = tempDir()
+  const mount = mountHost(dir)
+  try {
+    const expected = [
+      '/serverchan-watchdog/status',
+      '/serverchan-watchdog/config',
+      '/serverchan-watchdog/test',
+      '/serverchan-watchdog/ignore',
+    ]
+    assert.equal(mount.registrations.length, 4)
+    for (const route of mount.registrations) {
+      assert.equal(route.kind, 'exact', route.path)
+      assert.equal(route.auth, 'required', route.path)
+      assert.ok(expected.includes(route.path), route.path)
+    }
+    assert.deepEqual(mount.registrations.map(route => route.path).sort(), [...expected].sort())
+
+    for (const path of ['/serverchan-watchdog/status', '/serverchan-watchdog/config']) {
+      const remote = await callRoute(mount.routes, path, 'GET', undefined, '192.168.1.5')
+      assert.equal(remote.status, 403, path)
+    }
+    for (const path of ['/serverchan-watchdog/config', '/serverchan-watchdog/test', '/serverchan-watchdog/ignore']) {
+      const remote = await callRoute(mount.routes, path, 'POST', '{}', '192.168.1.5')
+      assert.equal(remote.status, 403, `${path} remote`)
+      // Loopback writes without a JSON content type are still refused by guardWrite.
+      const wrongType = await callRoute(mount.routes, path, 'POST')
+      assert.equal(wrongType.status, 415, `${path} content-type`)
+    }
+    const wrongMethod = await callRoute(mount.routes, '/serverchan-watchdog/status', 'POST', '{}')
+    assert.equal(wrongMethod.status, 405)
+    const testWrongMethod = await callRoute(mount.routes, '/serverchan-watchdog/test', 'GET')
+    assert.equal(testWrongMethod.status, 405)
+  } finally {
+    mount.cleanup()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('session/created never throws or vetoes creation when recovery fails', async () => {
+  const dir = tempDir()
+  const mount = mountHost(dir)
+  try {
+    // Log read failure (a throwing events getter escapes readSessionLog's snapshot guard).
+    const logThrowSession = Object.defineProperty({ id: 'sess-read-throw' }, 'events', {
+      get() { throw new Error('secret-token-should-not-log') },
+    })
+    assert.doesNotThrow(() => {
+      mount.emit('session/created', logThrowSession)
+    })
+    assert.ok(mount.warnings.some(line => line.includes('recovery skipped for session sess-read-throw')))
+    assert.equal(mount.warnings.some(line => line.includes('secret-token-should-not-log')), false)
+
+    // Session property access failure inside the listener itself.
+    const throwingSession = Object.defineProperty({}, 'id', {
+      get() { throw new Error('secret-id-should-not-log') },
+    })
+    assert.doesNotThrow(() => mount.emit('session/created', throwingSession))
+    assert.ok(mount.warnings.some(line => line.includes('session setup skipped for session unknown')))
+    assert.equal(mount.warnings.some(line => line.includes('secret-id-should-not-log')), false)
+
+    // Store write failure inside retainOpen (temp path is a directory).
+    new SettingsStore(dir).ignore({
+      id: 'q:stale',
+      kind: 'question',
+      sessionId: 'sess-write-fail',
+      detail: 'stale',
+      startedAt: 1,
+      ignoredAt: 2,
+    })
+    // Refresh the mounted store's in-memory dismissal set, then make its
+    // atomic temp-file write fail.
+    assert.equal((await callRoute(mount.routes, '/serverchan-watchdog/status', 'GET')).status, 200)
+    mkdirSync(join(dir, `state.json.tmp-${process.pid}`))
+    const openCall = {
+      type: 'tool/call',
+      time: Date.now(),
+      data: {
+        callId: 'fresh',
+        name: 'ask_user_question',
+        arguments: JSON.stringify({ questions: [{ question: '新问题' }] }),
+      },
+    }
+    assert.doesNotThrow(() => {
+      mount.emit('session/created', {
+        id: 'sess-write-fail',
+        snapshotEvents: () => [openCall],
+      })
+    })
+    assert.ok(mount.warnings.some(line => line.includes('recovery skipped for session sess-write-fail')))
+    assert.equal(new SettingsStore(dir).isIgnored('sess-write-fail', 'q:stale'), true)
+  } finally {
+    mount.cleanup()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('live timed question alert survives pending result and stops on user-question-reply', async () => {
+  const dir = tempDir()
+  const dispatcher = getGlobalDispatcher()
+  assert.ok(dispatcher instanceof MockAgent)
+  const pushes: string[] = []
+  dispatcher.get('https://sctapi.ftqq.com').intercept({
+    path: '/SCTtimedlive.send',
+    method: 'POST',
+  }).reply(200, () => {
+    pushes.push('push')
+    return JSON.stringify({ code: 0 })
+  }).persist()
+  new SettingsStore(dir).update({ sendkey: 'SCTtimedlive', thresholdMinutes: 1, repeatMinutes: 1 })
+  const mount = mountHost(dir)
+  const session = { id: 'sess-timed-live', snapshotEvents: () => [] as unknown[] }
+  const ask = (callId: string): Record<string, unknown> => ({
+    type: 'tool/call',
+    data: {
+      callId,
+      name: 'ask_user_question',
+      arguments: JSON.stringify({ questions: [{ question: callId }] }),
+    },
+  })
+  const baseNow = Date.now()
+  try {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'], now: baseNow })
+    mount.emit('session/created', session)
+    mount.emit('session/event', session, ask('timed-1'))
+    mount.emit('session/event', session, { type: 'tool/result', data: timedPendingData('timed-1') })
+
+    let status = await callRoute(mount.routes, '/serverchan-watchdog/status', 'GET')
+    assert.deepEqual(idsOf(status.json['pending']), ['q:timed-1'])
+
+    // An anonymous result for another question must not consume the timed one.
+    mount.emit('session/event', session, ask('other-1'))
+    mount.emit('session/event', session, { type: 'tool/result', data: { message: {} } })
+    status = await callRoute(mount.routes, '/serverchan-watchdog/status', 'GET')
+    assert.deepEqual(idsOf(status.json['pending']), ['q:timed-1'])
+
+    mock.timers.tick(59_999)
+    await flushImmediates()
+    assert.equal(pushes.length, 0)
+
+    mock.timers.tick(1)
+    await waitForImmediates(() => pushes.length === 1)
+    await flushImmediates()
+    assert.equal(pushes.length, 1)
+    status = await callRoute(mount.routes, '/serverchan-watchdog/status', 'GET')
+    assert.deepEqual(idsOf(status.json['pending']), ['q:timed-1'])
+    assert.equal((status.json['pending'] as Array<{ pushes?: unknown }>)[0]?.pushes, 1)
+
+    // Reply closes tracking before the repeat interval elapses.
+    mount.emit('session/event', session, userQuestionReply('timed-1', 'answered'))
+    status = await callRoute(mount.routes, '/serverchan-watchdog/status', 'GET')
+    assert.deepEqual(idsOf(status.json['pending']), [])
+
+    mock.timers.tick(120_000)
+    await flushImmediates()
+    assert.equal(pushes.length, 1)
+  } finally {
+    mount.cleanup()
+    mock.timers.reset()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('timed question replies with cancelled, error results, and session/disposed stop tracking', async () => {
+  const dir = tempDir()
+  const mount = mountHost(dir)
+  const session = { id: 'sess-timed-close', snapshotEvents: () => [] as unknown[] }
+  const ask = (callId: string): Record<string, unknown> => ({
+    type: 'tool/call',
+    data: {
+      callId,
+      name: 'ask_user_question',
+      arguments: JSON.stringify({ questions: [{ question: callId }] }),
+    },
+  })
+  const pending = (callId: string): void => {
+    mount.emit('session/event', session, ask(callId))
+    mount.emit('session/event', session, { type: 'tool/result', data: timedPendingData(callId) })
+  }
+  const pendingIds = async (): Promise<string[]> => {
+    const status = await callRoute(mount.routes, '/serverchan-watchdog/status', 'GET')
+    return idsOf(status.json['pending'])
+  }
+  try {
+    mount.emit('session/created', session)
+
+    pending('cancelled-1')
+    assert.deepEqual(await pendingIds(), ['q:cancelled-1'])
+    mount.emit('session/event', session, userQuestionReply('cancelled-1', 'cancelled'))
+    assert.deepEqual(await pendingIds(), [])
+
+    pending('is-error-1')
+    assert.deepEqual(await pendingIds(), ['q:is-error-1'])
+    mount.emit('session/event', session, {
+      type: 'tool/result',
+      data: {
+        message: {
+          source: { kind: 'tool', callId: 'is-error-1' },
+          isError: true,
+          content: [{ type: 'text', text: JSON.stringify({ pending: true, callId: 'is-error-1' }) }],
+        },
+      },
+    })
+    assert.deepEqual(await pendingIds(), [])
+
+    pending('data-error-1')
+    assert.deepEqual(await pendingIds(), ['q:data-error-1'])
+    mount.emit('session/event', session, {
+      type: 'tool/result',
+      data: { ...timedPendingData('data-error-1'), error: { code: 'cancelled' } },
+    })
+    assert.deepEqual(await pendingIds(), [])
+
+    pending('dispose-1')
+    assert.deepEqual(await pendingIds(), ['q:dispose-1'])
+    mount.emit('session/disposed', session)
+    assert.deepEqual(await pendingIds(), [])
+
+    // Legacy blocking mode: an ordinary non-pending result stops immediately.
+    mount.emit('session/event', session, ask('legacy-1'))
+    assert.deepEqual(await pendingIds(), ['q:legacy-1'])
+    mount.emit('session/event', session, {
+      type: 'tool/result',
+      data: {
+        message: {
+          source: { kind: 'tool', callId: 'legacy-1' },
+          content: [{ type: 'text', text: JSON.stringify({ answers: { q1: 'yes' } }) }],
+        },
+      },
+    })
+    assert.deepEqual(await pendingIds(), [])
+    await flushTimers()
+  } finally {
+    mount.cleanup()
+    await flushTimers()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('user-question-reply clears an ignored timed question dismissal', async () => {
+  const dir = tempDir()
+  const mount = mountHost(dir)
+  const session = { id: 'sess-timed-ignore', snapshotEvents: () => [] as unknown[] }
+  try {
+    mount.emit('session/created', session)
+    mount.emit('session/event', session, {
+      type: 'tool/call',
+      data: {
+        callId: 'timed-ignore',
+        name: 'ask_user_question',
+        arguments: JSON.stringify({ questions: [{ question: '忽略后再回答' }] }),
+      },
+    })
+    mount.emit('session/event', session, { type: 'tool/result', data: timedPendingData('timed-ignore') })
+    const ignored = await callRoute(
+      mount.routes,
+      '/serverchan-watchdog/ignore',
+      'POST',
+      JSON.stringify({ sessionId: session.id, id: 'q:timed-ignore' }),
+    )
+    assert.equal(ignored.status, 200)
+    assert.deepEqual(idsOf(ignored.json['ignored']), ['q:timed-ignore'])
+    assert.deepEqual(idsOf(ignored.json['pending']), [])
+
+    mount.emit('session/event', session, userQuestionReply('timed-ignore', 'answered'))
+    const status = await callRoute(mount.routes, '/serverchan-watchdog/status', 'GET')
+    assert.deepEqual(idsOf(status.json['pending']), [])
+    assert.deepEqual(idsOf(status.json['ignored']), [])
+    assert.equal(new SettingsStore(dir).isIgnored(session.id, 'q:timed-ignore'), false)
+    await flushTimers()
+  } finally {
+    mount.cleanup()
+    await flushTimers()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('restart recovery alerts for a timed pending question and skips replied ones', async () => {
+  const dir = tempDir()
+  const dispatcher = getGlobalDispatcher()
+  assert.ok(dispatcher instanceof MockAgent)
+  const pushes: string[] = []
+  dispatcher.get('https://sctapi.ftqq.com').intercept({
+    path: '/SCTtimedrecover.send',
+    method: 'POST',
+  }).reply(200, () => {
+    pushes.push('push')
+    return JSON.stringify({ code: 0 })
+  }).persist()
+  new SettingsStore(dir).update({ sendkey: 'SCTtimedrecover', thresholdMinutes: 1, repeatMinutes: 0 })
+  const startedAt = Date.now() - 10 * 60_000
+  const ask = {
+    type: 'tool/call',
+    time: startedAt,
+    data: {
+      callId: 'timed-recover',
+      name: 'ask_user_question',
+      arguments: JSON.stringify({ questions: [{ question: '重启后还在等吗？' }] }),
+    },
+  }
+  const timedResult = { type: 'tool/result', time: startedAt + 1_000, data: timedPendingData('timed-recover') }
+  let events: Array<Record<string, unknown>> = [ask, timedResult]
+  const session = { id: 'sess-timed-recover', snapshotEvents: () => events }
+  const mounts: HostMount[] = []
+  try {
+    const first = mountHost(dir)
+    mounts.push(first)
+    first.emit('session/created', session)
+    let status = await callRoute(first.routes, '/serverchan-watchdog/status', 'GET')
+    assert.deepEqual(idsOf(status.json['pending']), ['q:timed-recover'])
+
+    await waitForDelayed(() => pushes.length === 1)
+    await waitForDelayed(() => pushes.length >= 1, 5)
+    assert.equal(pushes.length, 1)
+    status = await callRoute(first.routes, '/serverchan-watchdog/status', 'GET')
+    assert.deepEqual(idsOf(status.json['pending']), ['q:timed-recover'])
+    assert.equal((status.json['pending'] as Array<{ pushes?: unknown }>)[0]?.pushes, 1)
+    first.cleanup()
+
+    for (const outcome of ['answered', 'cancelled', undefined] as const) {
+      events = [
+        ask,
+        timedResult,
+        userQuestionReply('timed-recover', outcome),
+      ]
+      const next = mountHost(dir)
+      mounts.push(next)
+      next.emit('session/created', session)
+      await waitForDelayed(() => false, 5)
+      status = await callRoute(next.routes, '/serverchan-watchdog/status', 'GET')
+      assert.deepEqual(idsOf(status.json['pending']), [], String(outcome))
+      assert.equal(pushes.length, 1, String(outcome))
+      next.cleanup()
+    }
+  } finally {
+    for (const mount of mounts.reverse()) mount.cleanup()
+    await flushTimers()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('recovered timed question stays outside the anonymous FIFO and status omits continued', async () => {
+  const dir = tempDir()
+  const mount = mountHost(dir)
+  const startedAt = Date.now()
+  const events = [
+    {
+      type: 'tool/call',
+      time: startedAt,
+      data: {
+        callId: 'timed-recovered',
+        name: 'ask_user_question',
+        arguments: JSON.stringify({ questions: [{ question: '恢复后仍等待' }] }),
+      },
+    },
+    { type: 'tool/result', time: startedAt + 1, data: timedPendingData('timed-recovered') },
+  ]
+  const session = { id: 'sess-recovered-continued', snapshotEvents: () => events }
+  try {
+    mount.emit('session/created', session)
+    let status = await callRoute(mount.routes, '/serverchan-watchdog/status', 'GET')
+    assert.deepEqual(idsOf(status.json['pending']), ['q:timed-recovered'])
+    const recoveredRow = (status.json['pending'] as Array<Record<string, unknown>>)[0]
+    assert.ok(recoveredRow !== undefined)
+    assert.equal(Object.hasOwn(recoveredRow, 'continued'), false)
+
+    mount.emit('session/event', session, {
+      type: 'tool/call',
+      data: {
+        callId: 'fresh-1',
+        name: 'ask_user_question',
+        arguments: JSON.stringify({ questions: [{ question: '新问题' }] }),
+      },
+    })
+    status = await callRoute(mount.routes, '/serverchan-watchdog/status', 'GET')
+    assert.deepEqual(idsOf(status.json['pending']), ['q:timed-recovered', 'q:fresh-1'])
+
+    // The anonymous result closes the new ordinary question, not the recovered timed one.
+    mount.emit('session/event', session, { type: 'tool/result', data: { message: {} } })
+    status = await callRoute(mount.routes, '/serverchan-watchdog/status', 'GET')
+    assert.deepEqual(idsOf(status.json['pending']), ['q:timed-recovered'])
+    const remainingRow = (status.json['pending'] as Array<Record<string, unknown>>)[0]
+    assert.ok(remainingRow !== undefined)
+    assert.equal(Object.hasOwn(remainingRow, 'continued'), false)
+
+    // A second anonymous result still leaves the timed question alone.
+    mount.emit('session/event', session, { type: 'tool/result', data: { message: {} } })
+    status = await callRoute(mount.routes, '/serverchan-watchdog/status', 'GET')
+    assert.deepEqual(idsOf(status.json['pending']), ['q:timed-recovered'])
+    await flushTimers()
+  } finally {
+    mount.cleanup()
+    await flushTimers()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('live payload-only timed pending result is protected from anonymous results', async () => {
+  const dir = tempDir()
+  const mount = mountHost(dir)
+  const session = { id: 'sess-payload-only', snapshotEvents: () => [] as unknown[] }
+  const ask = (callId: string): Record<string, unknown> => ({
+    type: 'tool/call',
+    data: {
+      callId,
+      name: 'ask_user_question',
+      arguments: JSON.stringify({ questions: [{ question: callId }] }),
+    },
+  })
+  try {
+    mount.emit('session/created', session)
+    mount.emit('session/event', session, ask('timed-payload'))
+    mount.emit('session/event', session, {
+      type: 'tool/result',
+      data: {
+        message: {
+          content: [{
+            type: 'text',
+            text: JSON.stringify({ pending: true, callId: 'timed-payload', message: '仅 payload 带 callId' }),
+          }],
+        },
+      },
+    })
+    let status = await callRoute(mount.routes, '/serverchan-watchdog/status', 'GET')
+    assert.deepEqual(idsOf(status.json['pending']), ['q:timed-payload'])
+
+    mount.emit('session/event', session, ask('sibling-payload'))
+    status = await callRoute(mount.routes, '/serverchan-watchdog/status', 'GET')
+    assert.deepEqual(idsOf(status.json['pending']), ['q:timed-payload', 'q:sibling-payload'])
+    mount.emit('session/event', session, { type: 'tool/result', data: { message: {} } })
+    status = await callRoute(mount.routes, '/serverchan-watchdog/status', 'GET')
+    assert.deepEqual(idsOf(status.json['pending']), ['q:timed-payload'])
+    await flushTimers()
+  } finally {
+    mount.cleanup()
+    await flushTimers()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('restoring an ignored timed question does not put it back in the anonymous FIFO', async () => {
+  const dir = tempDir()
+  const mount = mountHost(dir)
+  const session = { id: 'sess-restore-continued', snapshotEvents: () => [] as unknown[] }
+  try {
+    mount.emit('session/created', session)
+    mount.emit('session/event', session, {
+      type: 'tool/call',
+      data: {
+        callId: 'timed-restore',
+        name: 'ask_user_question',
+        arguments: JSON.stringify({ questions: [{ question: '忽略再恢复' }] }),
+      },
+    })
+    mount.emit('session/event', session, { type: 'tool/result', data: timedPendingData('timed-restore') })
+
+    const ignored = await callRoute(
+      mount.routes,
+      '/serverchan-watchdog/ignore',
+      'POST',
+      JSON.stringify({ sessionId: session.id, id: 'q:timed-restore' }),
+    )
+    assert.equal(ignored.status, 200)
+    assert.deepEqual(idsOf(ignored.json['pending']), [])
+    assert.deepEqual(idsOf(ignored.json['ignored']), ['q:timed-restore'])
+
+    const restored = await callRoute(
+      mount.routes,
+      '/serverchan-watchdog/ignore',
+      'POST',
+      JSON.stringify({ sessionId: session.id, id: 'q:timed-restore', restore: true }),
+    )
+    assert.equal(restored.status, 200)
+    assert.deepEqual(idsOf(restored.json['pending']), ['q:timed-restore'])
+    assert.deepEqual(idsOf(restored.json['ignored']), [])
+
+    mount.emit('session/event', session, { type: 'tool/result', data: { message: {} } })
+    const status = await callRoute(mount.routes, '/serverchan-watchdog/status', 'GET')
+    assert.deepEqual(idsOf(status.json['pending']), ['q:timed-restore'])
+    await flushTimers()
+  } finally {
+    mount.cleanup()
+    await flushTimers()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('restart recovery restores an ignored timed question without anonymous FIFO protection loss', async () => {
+  const dir = tempDir()
+  const mounts: HostMount[] = []
+  const startedAt = Date.now()
+  const events = [
+    {
+      type: 'tool/call',
+      time: startedAt,
+      data: {
+        callId: 'timed-restart-restore',
+        name: 'ask_user_question',
+        arguments: JSON.stringify({ questions: [{ question: '重启后恢复的定时问题' }] }),
+      },
+    },
+    { type: 'tool/result', time: startedAt + 1, data: timedPendingData('timed-restart-restore') },
+  ]
+  const session = { id: 'sess-restart-continued', snapshotEvents: () => events }
+  try {
+    const first = mountHost(dir)
+    mounts.push(first)
+    first.emit('session/created', session)
+    const ignored = await callRoute(
+      first.routes,
+      '/serverchan-watchdog/ignore',
+      'POST',
+      JSON.stringify({ sessionId: session.id, id: 'q:timed-restart-restore' }),
+    )
+    assert.equal(ignored.status, 200)
+    assert.deepEqual(idsOf(ignored.json['ignored']), ['q:timed-restart-restore'])
+    first.cleanup()
+
+    const second = mountHost(dir)
+    mounts.push(second)
+    second.emit('session/created', session)
+    let status = await callRoute(second.routes, '/serverchan-watchdog/status', 'GET')
+    assert.deepEqual(idsOf(status.json['pending']), [])
+    assert.deepEqual(idsOf(status.json['ignored']), ['q:timed-restart-restore'])
+
+    const restored = await callRoute(
+      second.routes,
+      '/serverchan-watchdog/ignore',
+      'POST',
+      JSON.stringify({ sessionId: session.id, id: 'q:timed-restart-restore', restore: true }),
+    )
+    assert.equal(restored.status, 200)
+    assert.deepEqual(idsOf(restored.json['pending']), ['q:timed-restart-restore'])
+    assert.deepEqual(idsOf(restored.json['ignored']), [])
+
+    second.emit('session/event', session, { type: 'tool/result', data: { message: {} } })
+    status = await callRoute(second.routes, '/serverchan-watchdog/status', 'GET')
+    assert.deepEqual(idsOf(status.json['pending']), ['q:timed-restart-restore'])
+    await flushTimers()
+  } finally {
+    for (const mount of mounts.reverse()) mount.cleanup()
+    await flushTimers()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('session/created skips non-string or throwing ids and still recovers later sessions', async () => {
+  const dir = tempDir()
+  const mount = mountHost(dir)
+  const normalSession = { id: 'sess-normal-after-bad', snapshotEvents: () => [] as unknown[] }
+  try {
+    assert.doesNotThrow(() => {
+      mount.emit('session/created', { id: Symbol('bad'), snapshotEvents: () => [] })
+    })
+    assert.doesNotThrow(() => {
+      mount.emit('session/created', Object.defineProperty({ snapshotEvents: () => [] }, 'id', {
+        get() { throw new Error('secret-id-getter') },
+      }))
+    })
+    assert.doesNotThrow(() => {
+      mount.emit('session/created', {
+        id: { toString() { throw new Error('secret-id-tostring') } },
+        snapshotEvents: () => [],
+      })
+    })
+    assert.ok(mount.warnings.filter(line => line.includes('session setup skipped for session unknown')).length >= 3)
+    assert.equal(mount.warnings.some(line => line.includes('secret-id')), false)
+
+    mount.emit('session/created', normalSession)
+    mount.emit('session/event', normalSession, {
+      type: 'tool/call',
+      data: {
+        callId: 'normal-after-bad',
+        name: 'ask_user_question',
+        arguments: JSON.stringify({ questions: [{ question: '正常会话' }] }),
+      },
+    })
+    const status = await callRoute(mount.routes, '/serverchan-watchdog/status', 'GET')
+    assert.deepEqual(idsOf(status.json['pending']), ['q:normal-after-bad'])
+    await flushTimers()
+  } finally {
+    mount.cleanup()
+    await flushTimers()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('startup sessions list skips bad session ids and recovers the remaining sessions', async () => {
+  const dir = tempDir()
+  const normalSession = {
+    id: 'sess-list-normal',
+    snapshotEvents: () => [{
+      type: 'tool/call',
+      time: Date.now(),
+      data: {
+        callId: 'list-normal',
+        name: 'ask_user_question',
+        arguments: JSON.stringify({ questions: [{ question: '启动列表恢复' }] }),
+      },
+    }],
+  }
+  const badGetter = Object.defineProperty({ snapshotEvents: () => [] }, 'id', {
+    get() { throw new Error('secret-list-getter') },
+  })
+  const badToString = {
+    id: { toString() { throw new Error('secret-list-tostring') } },
+    snapshotEvents: () => [],
+  }
+  let mount: HostMount | undefined
+  try {
+    assert.doesNotThrow(() => {
+      mount = mountHost(dir, {
+        sessions: {
+          list: () => [
+            { id: Symbol('bad-list'), snapshotEvents: () => [] },
+            badGetter,
+            badToString,
+            normalSession,
+          ],
+        },
+      })
+    })
+    assert.ok(mount !== undefined)
+    const status = await callRoute(mount.routes, '/serverchan-watchdog/status', 'GET')
+    assert.deepEqual(idsOf(status.json['pending']), ['q:list-normal'])
+    assert.ok(mount.warnings.filter(line => line.includes('recovery skipped for session unknown')).length >= 3)
+    assert.equal(mount.warnings.some(line => line.includes('secret-list')), false)
+    await flushTimers()
+  } finally {
+    mount?.cleanup()
+    await flushTimers()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('restart recovery keeps a repaired timed ask pending, alerts, and closes on reply', async () => {
+  const dir = tempDir()
+  const dispatcher = getGlobalDispatcher()
+  assert.ok(dispatcher instanceof MockAgent)
+  const pushes: string[] = []
+  dispatcher.get('https://sctapi.ftqq.com').intercept({
+    path: '/SCTrepairrecover.send',
+    method: 'POST',
+  }).reply(200, () => {
+    pushes.push('push')
+    return JSON.stringify({ code: 0 })
+  }).persist()
+  new SettingsStore(dir).update({ sendkey: 'SCTrepairrecover', thresholdMinutes: 1, repeatMinutes: 0 })
+  const startedAt = Date.now() - 10 * 60_000
+  const ask = { ...askCallEvent('repaired-recover'), time: startedAt }
+  const repair = {
+    type: 'tool/result',
+    time: startedAt + 1_000,
+    data: outcomeUnknownRepairData('repaired-recover'),
+  }
+  const baseEvents: Array<Record<string, unknown>> = [timedHeaderEvent(), ask, repair]
+  let events = baseEvents
+  const session = { id: 'sess-repair-recover', snapshotEvents: () => events }
+  const mounts: HostMount[] = []
+  try {
+    const first = mountHost(dir)
+    mounts.push(first)
+    first.emit('session/created', session)
+    let status = await callRoute(first.routes, '/serverchan-watchdog/status', 'GET')
+    assert.deepEqual(idsOf(status.json['pending']), ['q:repaired-recover'])
+    const row = (status.json['pending'] as Array<Record<string, unknown>>)[0]
+    assert.ok(row !== undefined)
+    assert.equal(Object.hasOwn(row, 'continued'), false)
+
+    await waitForDelayed(() => pushes.length === 1)
+    await waitForDelayed(() => pushes.length >= 1, 5)
+    assert.equal(pushes.length, 1)
+
+    // Anonymous results must not close the repaired timed question.
+    first.emit('session/event', session, { type: 'tool/result', data: { message: {} } })
+    first.emit('session/event', session, { type: 'tool/result', data: { message: {} } })
+    status = await callRoute(first.routes, '/serverchan-watchdog/status', 'GET')
+    assert.deepEqual(idsOf(status.json['pending']), ['q:repaired-recover'])
+    first.cleanup()
+
+    for (const outcome of ['answered', 'cancelled', undefined] as const) {
+      events = [...baseEvents, userQuestionReply('repaired-recover', outcome)]
+      const next = mountHost(dir)
+      mounts.push(next)
+      next.emit('session/created', session)
+      await waitForDelayed(() => false, 5)
+      status = await callRoute(next.routes, '/serverchan-watchdog/status', 'GET')
+      assert.deepEqual(idsOf(status.json['pending']), [], String(outcome))
+      assert.equal(pushes.length, 1, String(outcome))
+      next.cleanup()
+    }
+  } finally {
+    for (const mount of mounts.reverse()) mount.cleanup()
+    await flushTimers()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('recovered timed ask stays pending when the repair arrives live after restart', async () => {
+  const dir = tempDir()
+  const dispatcher = getGlobalDispatcher()
+  assert.ok(dispatcher instanceof MockAgent)
+  const pushes: string[] = []
+  dispatcher.get('https://sctapi.ftqq.com').intercept({
+    path: '/SCTrepairrecoverlive.send',
+    method: 'POST',
+  }).reply(200, () => {
+    pushes.push('push')
+    return JSON.stringify({ code: 0 })
+  }).persist()
+  new SettingsStore(dir).update({ sendkey: 'SCTrepairrecoverlive', thresholdMinutes: 1, repeatMinutes: 0 })
+  const startedAt = Date.now() - 10 * 60_000
+  const events = [
+    timedHeaderEvent(),
+    { ...askCallEvent('repaired-live-recover'), time: startedAt },
+  ]
+  const session = { id: 'sess-repair-recover-live', snapshotEvents: () => events }
+  const mount = mountHost(dir)
+  try {
+    mount.emit('session/created', session)
+    let status = await callRoute(mount.routes, '/serverchan-watchdog/status', 'GET')
+    assert.deepEqual(idsOf(status.json['pending']), ['q:repaired-live-recover'])
+
+    await waitForDelayed(() => pushes.length === 1)
+    await waitForDelayed(() => pushes.length >= 1, 5)
+    assert.equal(pushes.length, 1)
+
+    mount.emit('session/event', session, {
+      type: 'tool/result',
+      data: outcomeUnknownRepairData('repaired-live-recover'),
+    })
+    status = await callRoute(mount.routes, '/serverchan-watchdog/status', 'GET')
+    assert.deepEqual(idsOf(status.json['pending']), ['q:repaired-live-recover'])
+    const row = (status.json['pending'] as Array<Record<string, unknown>>)[0]
+    assert.ok(row !== undefined)
+    assert.equal(Object.hasOwn(row, 'continued'), false)
+
+    mount.emit('session/event', session, { type: 'tool/result', data: { message: {} } })
+    status = await callRoute(mount.routes, '/serverchan-watchdog/status', 'GET')
+    assert.deepEqual(idsOf(status.json['pending']), ['q:repaired-live-recover'])
+
+    mount.emit('session/event', session, userQuestionReply('repaired-live-recover', 'answered'))
+    status = await callRoute(mount.routes, '/serverchan-watchdog/status', 'GET')
+    assert.deepEqual(idsOf(status.json['pending']), [])
+  } finally {
+    mount.cleanup()
+    await flushTimers()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('live TOOL_OUTCOME_UNKNOWN keeps only tracked timed ordinary asks open', async () => {
+  const dir = tempDir()
+  const mount = mountHost(dir)
+  const session = { id: 'sess-repair-live', snapshotEvents: () => [] as unknown[] }
+  const pendingIds = async (): Promise<string[]> => {
+    const status = await callRoute(mount.routes, '/serverchan-watchdog/status', 'GET')
+    return idsOf(status.json['pending'])
+  }
+  try {
+    mount.emit('session/created', session)
+    mount.emit('session/event', session, timedHeaderEvent())
+    mount.emit('session/event', session, askCallEvent('timed-repair'))
+    mount.emit('session/event', session, {
+      type: 'tool/result',
+      data: outcomeUnknownRepairData('timed-repair'),
+    })
+    assert.deepEqual(await pendingIds(), ['q:timed-repair'])
+
+    // The continued timed ask is detached from the anonymous FIFO.
+    mount.emit('session/event', session, askCallEvent('sibling'))
+    mount.emit('session/event', session, { type: 'tool/result', data: { message: {} } })
+    assert.deepEqual(await pendingIds(), ['q:timed-repair'])
+
+    // A legacy ask closes immediately on the repair.
+    mount.emit('session/event', session, legacyHeaderEvent())
+    mount.emit('session/event', session, askCallEvent('legacy-repair'))
+    mount.emit('session/event', session, {
+      type: 'tool/result',
+      data: outcomeUnknownRepairData('legacy-repair'),
+    })
+    assert.deepEqual(await pendingIds(), ['q:timed-repair'])
+
+    // A legacy ask replayed after switching to timed is not upgraded to timed.
+    mount.emit('session/event', session, legacyHeaderEvent())
+    mount.emit('session/event', session, askCallEvent('legacy-replay'))
+    mount.emit('session/event', session, timedHeaderEvent())
+    mount.emit('session/event', session, askCallEvent('legacy-replay'))
+    mount.emit('session/event', session, {
+      type: 'tool/result',
+      data: outcomeUnknownRepairData('legacy-replay'),
+    })
+    assert.deepEqual(await pendingIds(), ['q:timed-repair'])
+
+    // Replaying a tracked timed ask after switching to legacy keeps it timed.
+    mount.emit('session/event', session, legacyHeaderEvent())
+    mount.emit('session/event', session, askCallEvent('timed-repair'))
+    mount.emit('session/event', session, {
+      type: 'tool/result',
+      data: outcomeUnknownRepairData('timed-repair'),
+    })
+    assert.deepEqual(await pendingIds(), ['q:timed-repair'])
+
+    // exit_plan_mode and plan-review intent under the timed schema close normally.
+    mount.emit('session/event', session, timedHeaderEvent())
+    mount.emit('session/event', session, askCallEvent('exit-repair', { name: 'exit_plan_mode' }))
+    mount.emit('session/event', session, {
+      type: 'tool/result',
+      data: outcomeUnknownRepairData('exit-repair'),
+    })
+    assert.deepEqual(await pendingIds(), ['q:timed-repair'])
+
+    mount.emit('session/event', session, askCallEvent('plan-repair', {
+      questions: [{ id: 'plan', question: '计划审查', intent: { kind: 'plan-review' } }],
+    }))
+    mount.emit('session/event', session, {
+      type: 'tool/result',
+      data: outcomeUnknownRepairData('plan-repair'),
+    })
+    assert.deepEqual(await pendingIds(), ['q:timed-repair'])
+
+    // The call is logged before argument validation. Malformed questions may
+    // be watched briefly, but a crash repair cannot keep them open.
+    for (const questions of [
+      [{ question: 'Missing id' }],
+      [{ id: 'first', question: 'Valid first question' }, { id: 'second' }],
+    ]) {
+      const callId = `invalid-${questions.length}`
+      mount.emit('session/event', session, askCallEvent(callId, { questions }))
+      assert.deepEqual(await pendingIds(), ['q:timed-repair', `q:${callId}`])
+      mount.emit('session/event', session, {
+        type: 'tool/result',
+        data: outcomeUnknownRepairData(callId),
+      })
+      assert.deepEqual(await pendingIds(), ['q:timed-repair'])
+    }
+
+    // PTC sub-calls have no native tool/call and are not watched by this seam.
+    mount.emit('session/event', session, { ...askCallEvent('ptc-repair'), type: 'tool/ptc-dispatch' })
+    mount.emit('session/event', session, {
+      type: 'tool/result',
+      data: outcomeUnknownRepairData('ptc-repair'),
+    })
+    assert.deepEqual(await pendingIds(), ['q:timed-repair'])
+
+    // TOOL_NOT_STARTED and ordinary errors/cancellations close a timed ask.
+    mount.emit('session/event', session, askCallEvent('not-started'))
+    mount.emit('session/event', session, {
+      type: 'tool/result',
+      data: outcomeUnknownRepairData('not-started', { code: 'TOOL_NOT_STARTED' }),
+    })
+    assert.deepEqual(await pendingIds(), ['q:timed-repair'])
+
+    mount.emit('session/event', session, askCallEvent('cancelled-repair'))
+    mount.emit('session/event', session, {
+      type: 'tool/result',
+      data: {
+        error: { name: 'AbortError', code: 'ABORTED' },
+        message: { isError: true, source: { kind: 'tool', callId: 'cancelled-repair' } },
+      },
+    })
+    assert.deepEqual(await pendingIds(), ['q:timed-repair'])
+
+    mount.emit('session/event', session, userQuestionReply('timed-repair', 'answered'))
+    assert.deepEqual(await pendingIds(), [])
+    await flushTimers()
+  } finally {
+    mount.cleanup()
+    await flushTimers()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('live continued replay does not requeue a timed pending ask into the anonymous FIFO', async () => {
+  const dir = tempDir()
+  const dispatcher = getGlobalDispatcher()
+  assert.ok(dispatcher instanceof MockAgent)
+  const pushes: string[] = []
+  dispatcher.get('https://sctapi.ftqq.com').intercept({
+    path: '/SCTreplaypending.send',
+    method: 'POST',
+  }).reply(200, () => {
+    pushes.push('push')
+    return JSON.stringify({ code: 0 })
+  }).persist()
+  new SettingsStore(dir).update({ sendkey: 'SCTreplaypending', thresholdMinutes: 1, repeatMinutes: 0 })
+  const baseNow = Date.now()
+  let mount: HostMount | undefined
+  try {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'], now: baseNow })
+    mount = mountHost(dir)
+    const session = { id: 'sess-replay-pending', snapshotEvents: () => [] as unknown[] }
+    mount.emit('session/created', session)
+    mount.emit('session/event', session, timedHeaderEvent())
+    mount.emit('session/event', session, askCallEvent('replay-pending'))
+    mount.emit('session/event', session, {
+      type: 'tool/result',
+      data: timedPendingData('replay-pending'),
+    })
+
+    mock.timers.tick(10_000)
+    // Replay while continued: no new FIFO slot and no timer reset.
+    mount.emit('session/event', session, askCallEvent('replay-pending'))
+    mount.emit('session/event', session, askCallEvent('ordinary-after'))
+    mount.emit('session/event', session, { type: 'tool/result', data: { message: {} } })
+    let status = await callRoute(mount.routes, '/serverchan-watchdog/status', 'GET')
+    assert.deepEqual(idsOf(status.json['pending']), ['q:replay-pending'])
+
+    // Consecutive anonymous results also leave the continued question alone.
+    mount.emit('session/event', session, { type: 'tool/result', data: { message: {} } })
+    mount.emit('session/event', session, { type: 'tool/result', data: { message: {} } })
+    status = await callRoute(mount.routes, '/serverchan-watchdog/status', 'GET')
+    assert.deepEqual(idsOf(status.json['pending']), ['q:replay-pending'])
+
+    mock.timers.tick(49_999)
+    await flushImmediates()
+    assert.equal(pushes.length, 0)
+    mock.timers.tick(1)
+    await waitForImmediates(() => pushes.length === 1)
+    await flushImmediates()
+    assert.equal(pushes.length, 1)
+
+    mount.emit('session/event', session, userQuestionReply('replay-pending', 'answered'))
+    status = await callRoute(mount.routes, '/serverchan-watchdog/status', 'GET')
+    assert.deepEqual(idsOf(status.json['pending']), [])
+  } finally {
+    mount?.cleanup()
+    mock.timers.reset()
+    await flushTimers()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('live continued replay does not requeue a TOOL_OUTCOME_UNKNOWN repaired ask', async () => {
+  const dir = tempDir()
+  const dispatcher = getGlobalDispatcher()
+  assert.ok(dispatcher instanceof MockAgent)
+  const pushes: string[] = []
+  dispatcher.get('https://sctapi.ftqq.com').intercept({
+    path: '/SCTreplayrepair.send',
+    method: 'POST',
+  }).reply(200, () => {
+    pushes.push('push')
+    return JSON.stringify({ code: 0 })
+  }).persist()
+  new SettingsStore(dir).update({ sendkey: 'SCTreplayrepair', thresholdMinutes: 1, repeatMinutes: 0 })
+  const baseNow = Date.now()
+  let mount: HostMount | undefined
+  try {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'], now: baseNow })
+    mount = mountHost(dir)
+    const session = { id: 'sess-replay-repair', snapshotEvents: () => [] as unknown[] }
+    mount.emit('session/created', session)
+    mount.emit('session/event', session, timedHeaderEvent())
+    mount.emit('session/event', session, askCallEvent('replay-repair'))
+    mount.emit('session/event', session, {
+      type: 'tool/result',
+      data: outcomeUnknownRepairData('replay-repair'),
+    })
+
+    mock.timers.tick(10_000)
+    mount.emit('session/event', session, askCallEvent('replay-repair'))
+    mount.emit('session/event', session, askCallEvent('ordinary-after'))
+    mount.emit('session/event', session, { type: 'tool/result', data: { message: {} } })
+    let status = await callRoute(mount.routes, '/serverchan-watchdog/status', 'GET')
+    assert.deepEqual(idsOf(status.json['pending']), ['q:replay-repair'])
+
+    mount.emit('session/event', session, { type: 'tool/result', data: { message: {} } })
+    status = await callRoute(mount.routes, '/serverchan-watchdog/status', 'GET')
+    assert.deepEqual(idsOf(status.json['pending']), ['q:replay-repair'])
+
+    mock.timers.tick(49_999)
+    await flushImmediates()
+    assert.equal(pushes.length, 0)
+    mock.timers.tick(1)
+    await waitForImmediates(() => pushes.length === 1)
+    await flushImmediates()
+    assert.equal(pushes.length, 1)
+
+    mount.emit('session/event', session, userQuestionReply('replay-repair', 'cancelled'))
+    status = await callRoute(mount.routes, '/serverchan-watchdog/status', 'GET')
+    assert.deepEqual(idsOf(status.json['pending']), [])
+  } finally {
+    mount?.cleanup()
+    mock.timers.reset()
+    await flushTimers()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('restart recovery keeps a continued question through replay and anonymous results', async () => {
+  const dir = tempDir()
+  const startedAt = Date.now()
+  const events = [
+    timedHeaderEvent(),
+    { ...askCallEvent('recover-replay'), time: startedAt },
+    { type: 'tool/result', time: startedAt + 1, data: outcomeUnknownRepairData('recover-replay') },
+  ]
+  const session = { id: 'sess-recover-replay', snapshotEvents: () => events }
+  const mount = mountHost(dir)
+  try {
+    mount.emit('session/created', session)
+    let status = await callRoute(mount.routes, '/serverchan-watchdog/status', 'GET')
+    assert.deepEqual(idsOf(status.json['pending']), ['q:recover-replay'])
+
+    mount.emit('session/event', session, askCallEvent('recover-replay'))
+    mount.emit('session/event', session, askCallEvent('new-ordinary'))
+    mount.emit('session/event', session, { type: 'tool/result', data: { message: {} } })
+    status = await callRoute(mount.routes, '/serverchan-watchdog/status', 'GET')
+    assert.deepEqual(idsOf(status.json['pending']), ['q:recover-replay'])
+
+    mount.emit('session/event', session, { type: 'tool/result', data: { message: {} } })
+    mount.emit('session/event', session, { type: 'tool/result', data: { message: {} } })
+    status = await callRoute(mount.routes, '/serverchan-watchdog/status', 'GET')
+    assert.deepEqual(idsOf(status.json['pending']), ['q:recover-replay'])
+
+    mount.emit('session/event', session, userQuestionReply('recover-replay', 'answered'))
+    status = await callRoute(mount.routes, '/serverchan-watchdog/status', 'GET')
+    assert.deepEqual(idsOf(status.json['pending']), [])
+  } finally {
+    mount.cleanup()
+    await flushTimers()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('restart recovery keeps an ignored continued question through replay and anonymous results', async () => {
+  const dir = tempDir()
+  const startedAt = Date.now()
+  const events = [
+    timedHeaderEvent(),
+    { ...askCallEvent('recover-ignored'), time: startedAt },
+    { type: 'tool/result', time: startedAt + 1, data: outcomeUnknownRepairData('recover-ignored') },
+  ]
+  const session = { id: 'sess-recover-ignored', snapshotEvents: () => events }
+  const mounts: HostMount[] = []
+  try {
+    const first = mountHost(dir)
+    mounts.push(first)
+    first.emit('session/created', session)
+    const ignored = await callRoute(
+      first.routes,
+      '/serverchan-watchdog/ignore',
+      'POST',
+      JSON.stringify({ sessionId: session.id, id: 'q:recover-ignored' }),
+    )
+    assert.equal(ignored.status, 200)
+    assert.deepEqual(idsOf(ignored.json['pending']), [])
+    assert.deepEqual(idsOf(ignored.json['ignored']), ['q:recover-ignored'])
+    first.cleanup()
+
+    const second = mountHost(dir)
+    mounts.push(second)
+    second.emit('session/created', session)
+    let status = await callRoute(second.routes, '/serverchan-watchdog/status', 'GET')
+    assert.deepEqual(idsOf(status.json['pending']), [])
+    assert.deepEqual(idsOf(status.json['ignored']), ['q:recover-ignored'])
+
+    second.emit('session/event', session, askCallEvent('recover-ignored'))
+    second.emit('session/event', session, { type: 'tool/result', data: { message: {} } })
+    second.emit('session/event', session, { type: 'tool/result', data: { message: {} } })
+    status = await callRoute(second.routes, '/serverchan-watchdog/status', 'GET')
+    assert.deepEqual(idsOf(status.json['pending']), [])
+    assert.deepEqual(idsOf(status.json['ignored']), ['q:recover-ignored'])
+
+    second.emit('session/event', session, userQuestionReply('recover-ignored', 'answered'))
+    status = await callRoute(second.routes, '/serverchan-watchdog/status', 'GET')
+    assert.deepEqual(idsOf(status.json['pending']), [])
+    assert.deepEqual(idsOf(status.json['ignored']), [])
+    assert.equal(new SettingsStore(dir).isIgnored(session.id, 'q:recover-ignored'), false)
+  } finally {
+    for (const mount of mounts.reverse()) mount.cleanup()
+    await flushTimers()
     rmSync(dir, { recursive: true, force: true })
   }
 })

@@ -42,7 +42,7 @@ import { fetch as undiciFetch, ProxyAgent } from 'undici'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-user-approval'
 import type {} from '@deepseek-ai/dsh-session'
-import { PendingTracker, buildPushUrl, describeExitPlanCall, describeQuestionCall, interactionKey, minutesValue, readSessionLog, recoverPending, truncate, type FireOutcome, type PendingInteraction, type PendingKind, type PendingSeed, type SessionEventView } from './core.ts'
+import { PendingTracker, buildPushUrl, describeExitPlanCall, describeQuestionCall, hasValidTimedQuestions, interactionKey, isOutcomeUnknownRepairToolResult, isTimedAskHeaderEvent, isTimedPendingToolResult, minutesValue, readSessionLog, recoverSessionState, timedPendingCallId, toolResultCallId, truncate, userQuestionReplyCallId, type FireOutcome, type PendingInteraction, type PendingKind, type PendingSeed, type SessionEventView } from './core.ts'
 
 export const name = 'serverchan-watchdog'
 
@@ -817,6 +817,22 @@ function guardWrite(req: IncomingMessage, res: ServerResponse): boolean {
   return true
 }
 
+/**
+ * DSH 0.3.0-rc.4 requires an explicit `auth` declaration on registered web
+ * routes. The local host-webserver typings predate that field, so keep the
+ * requirement on a named route type and let the structural subtype satisfy
+ * `web.register` without widening the shared host dependency.
+ */
+type WatchdogWebRoute = Parameters<Context['webServer']['register']>[0] & { auth: 'required' }
+
+function registerWatchdogRoute(
+  web: Pick<Context['webServer'], 'register'>,
+  route: Omit<WatchdogWebRoute, 'auth'>,
+): () => void {
+  const authenticated: WatchdogWebRoute = { ...route, auth: 'required' }
+  return web.register(authenticated)
+}
+
 async function readJsonBody(req: IncomingMessage, maxBytes = 64 * 1024): Promise<unknown> {
   const chunks: Buffer[] = []
   let size = 0
@@ -882,11 +898,67 @@ export function apply(ctx: Context, config: Config): void {
   const questionQueues = new Map<string, string[]>()
   /** Sessions currently attached. A restore for one that has gone must not push. */
   const liveSessions = new Set<string>()
+  /**
+   * Per-session callIds whose timed `tool/result` acknowledged that the prompt
+   * is still waiting. They stay tracked outside the anonymous-result FIFO until
+   * a named result or `user-question-reply` closes them.
+   */
+  const continuedQuestions = new Map<string, Set<string>>()
+
+  const markContinued = (sessionId: string, callId: string): void => {
+    let ids = continuedQuestions.get(sessionId)
+    if (ids === undefined) {
+      ids = new Set<string>()
+      continuedQuestions.set(sessionId, ids)
+    }
+    ids.add(callId)
+  }
+
+  const clearContinued = (sessionId: string, callId: string): void => {
+    const ids = continuedQuestions.get(sessionId)
+    if (ids === undefined) return
+    ids.delete(callId)
+    if (ids.size === 0) continuedQuestions.delete(sessionId)
+  }
+
+  const isContinued = (sessionId: string, callId: string): boolean =>
+    continuedQuestions.get(sessionId)?.has(callId) === true
+
+  /** Whether the latest `request/header` for a session advertised the timed ask schema. */
+  const sessionTimedAskSchema = new Map<string, boolean>()
+  /**
+   * Per-session ordinary `ask_user_question` callIds opened under the timed
+   * schema. A `TOOL_OUTCOME_UNKNOWN` crash-repair result only keeps these open;
+   * legacy, plan-review, and untracked calls close normally.
+   */
+  const timedAskCalls = new Map<string, Set<string>>()
+
+  const markTimedAsk = (sessionId: string, callId: string): void => {
+    let ids = timedAskCalls.get(sessionId)
+    if (ids === undefined) {
+      ids = new Set<string>()
+      timedAskCalls.set(sessionId, ids)
+    }
+    ids.add(callId)
+  }
+
+  const clearTimedAsk = (sessionId: string, callId: string): void => {
+    const ids = timedAskCalls.get(sessionId)
+    if (ids === undefined) return
+    ids.delete(callId)
+    if (ids.size === 0) timedAskCalls.delete(sessionId)
+  }
+
+  const isTimedAsk = (sessionId: string, callId: string): boolean =>
+    timedAskCalls.get(sessionId)?.has(callId) === true
 
   ctx.effect(() => () => {
     tracker.dispose()
     questionQueues.clear()
     liveSessions.clear()
+    continuedQuestions.clear()
+    sessionTimedAskSchema.clear()
+    timedAskCalls.clear()
   }, 'serverchan-watchdog: teardown')
 
   /**
@@ -900,6 +972,18 @@ export function apply(ctx: Context, config: Config): void {
     if (queue === undefined) questionQueues.set(sessionId, [callId])
     else if (!queue.includes(callId)) queue.push(callId)
   }
+
+  /** Remove every queued slot for one call, dropping the session entry when empty. */
+  const removeQueued = (sessionId: string, callId: string): void => {
+    const queue = questionQueues.get(sessionId)
+    if (queue === undefined) return
+    const kept = queue.filter(entry => entry !== callId)
+    if (kept.length === 0) questionQueues.delete(sessionId)
+    else if (kept.length !== queue.length) questionQueues.set(sessionId, kept)
+  }
+
+  const isQueued = (sessionId: string, callId: string): boolean =>
+    questionQueues.get(sessionId)?.includes(callId) === true
 
   /**
    * Collapse duplicate slots for one ignored call down to its first position.
@@ -937,11 +1021,33 @@ export function apply(ctx: Context, config: Config): void {
     // The log pair is still open — including asks that predate this plugin and
     // the crash window where the human answered before the result was written.
     // A dismissal must not re-arm the reminder. Question-shaped dismissals
-    // still occupy their FIFO slot so an anonymous result can clear them.
-    if (!store.isIgnored(seed.sessionId, seed.id)) tracker.start(seed)
-    if (seed.kind === 'question' || seed.kind === 'plan-review') {
+    // still occupy their FIFO slot so an anonymous result can clear them,
+    // unless the question was already acknowledged by a timed pending result:
+    // such a question stays outside the anonymous-result FIFO.
+    if (seed.continued === true) markContinued(sessionId, seed.id.slice(2))
+    if (!store.isIgnored(seed.sessionId, seed.id)) {
+      tracker.start({
+        id: seed.id,
+        kind: seed.kind,
+        sessionId: seed.sessionId,
+        detail: seed.detail,
+        startedAt: seed.startedAt,
+      })
+    }
+    if ((seed.kind === 'question' || seed.kind === 'plan-review') && seed.continued !== true) {
       enqueueQuestion(sessionId, seed.id.slice(2))
     }
+  }
+
+  /** Extract a usable session id without coercing arbitrary values or letting a throwing getter escape. */
+  const safeSessionId = (session: unknown): string | null => {
+    try {
+      const raw = (session as { id?: unknown } | null | undefined)?.id
+      if (typeof raw === 'string' && raw !== '') return raw
+    } catch {
+      // Fall through to the null sentinel; logs use the safe 'unknown' label.
+    }
+    return null
   }
 
   /**
@@ -949,35 +1055,43 @@ export function apply(ctx: Context, config: Config): void {
    * seeds (resume / process restart) never emit `session/event`, and because
    * DSH 0.1.2 removed `session.events` in favor of `snapshotEvents()`.
    */
-  const recoverSession = (session: { id: string }): void => {
-    let events: readonly SessionEventView[]
+  const recoverSession = (session: unknown): void => {
+    let sessionId = 'unknown'
     try {
-      events = readSessionLog(session)
+      const safeId = safeSessionId(session)
+      if (safeId === null) {
+        log.warn('recovery skipped for session unknown')
+        return
+      }
+      sessionId = safeId
+      const events: readonly SessionEventView[] = readSessionLog(session)
+      const recovered = recoverSessionState(events, sessionId)
+      if (events.length > 0) sessionTimedAskSchema.set(sessionId, recovered.timedAskSchema)
+      for (const callId of recovered.timedAskCallIds) markTimedAsk(sessionId, callId)
+      const seeds: PendingSeed[] = recovered.seeds
+      // An empty log is also what a thrown snapshot becomes. Pruning dismissals
+      // on that read would bring the reminder back at the next successful boot.
+      // `seeds` already folds callId-less results in FIFO order, so a dismissal
+      // those results consumed is absent here and retainOpen drops it instead
+      // of leaving a tombstone that would swallow the next anonymous result.
+      if (events.length > 0) store.retainOpen(sessionId, new Set(seeds.map(seed => seed.id)))
+      for (const seed of seeds) armRecovered(sessionId, seed)
     } catch {
-      log.warn(`recovery skipped for session ${session.id}`)
-      return
+      // A `session/created` listener that throws vetoes and rolls back the
+      // whole session in DSH 0.3.0-rc.4. Recovery is best-effort: log only the
+      // session id and skip this session rather than blocking the host.
+      log.warn(`recovery skipped for session ${sessionId}`)
     }
-    let seeds: PendingSeed[]
-    try {
-      seeds = recoverPending(events, session.id)
-    } catch {
-      log.warn(`recovery skipped for session ${session.id}`)
-      return
-    }
-    // An empty log is also what a thrown snapshot becomes. Pruning dismissals
-    // on that read would bring the reminder back at the next successful boot.
-    // `seeds` already folds callId-less results in FIFO order, so a dismissal
-    // those results consumed is absent here and retainOpen drops it instead
-    // of leaving a tombstone that would swallow the next anonymous result.
-    if (events.length > 0) store.retainOpen(session.id, new Set(seeds.map(seed => seed.id)))
-    for (const seed of seeds) armRecovered(session.id, seed)
   }
 
   const watchQuestion = (sessionId: string, callId: string, seed: Parameters<PendingTracker['start']>[0]): void => {
     // A replay of the same callId is the same ask. A second queue slot would
     // survive the result that closes the first and then swallow the next one.
-    enqueueQuestion(sessionId, callId)
+    // A continued question stays outside the anonymous-result FIFO, so its
+    // replay must not enqueue it again (whether or not it was dismissed).
+    if (!isContinued(sessionId, callId)) enqueueQuestion(sessionId, callId)
     if (store.isIgnored(sessionId, seed.id)) return
+    // start() is idempotent: a replay keeps the original timer and startedAt.
     tracker.start(seed)
   }
 
@@ -988,6 +1102,9 @@ export function apply(ctx: Context, config: Config): void {
     liveSessions.delete(session.id)
     tracker.stopWhere(pending => pending.sessionId === session.id)
     questionQueues.delete(session.id)
+    continuedQuestions.delete(session.id)
+    sessionTimedAskSchema.delete(session.id)
+    timedAskCalls.delete(session.id)
   })
 
   const boot = settings()
@@ -1001,24 +1118,65 @@ export function apply(ctx: Context, config: Config): void {
     // always tracked, and `enabled` is re-read per fire. Skipping the wiring
     // while off would make turning the switch on need a restart.
     ctx.on('session/created', session => {
-      liveSessions.add(session.id)
-      recoverSession(session)
+      let sessionId = 'unknown'
+      try {
+        const safeId = safeSessionId(session)
+        if (safeId === null) {
+          log.warn('session setup skipped for session unknown')
+          return
+        }
+        sessionId = safeId
+        liveSessions.add(sessionId)
+        recoverSession(session)
+      } catch {
+        // Never let listener failures veto creation of the user's session.
+        log.warn(`session setup skipped for session ${sessionId}`)
+      }
     })
     const sessions = ctx.get('sessions')
     if (sessions !== undefined) {
       for (const session of sessions.list()) {
-        liveSessions.add(session.id)
-        recoverSession(session)
+        let sessionId = 'unknown'
+        try {
+          const safeId = safeSessionId(session)
+          if (safeId === null) {
+            log.warn('recovery skipped for session unknown')
+            continue
+          }
+          sessionId = safeId
+          liveSessions.add(sessionId)
+          recoverSession(session)
+        } catch {
+          log.warn(`recovery skipped for session ${sessionId}`)
+        }
       }
     }
 
     ctx.on('session/event', (session, event) => {
+      if (event.type === 'request/header') {
+        sessionTimedAskSchema.set(session.id, isTimedAskHeaderEvent(event.data as unknown as Record<string, unknown>))
+        return
+      }
       if (event.type === 'tool/call') {
         const callId = event.data.callId
         if (event.data.name === 'ask_user_question') {
           const described = describeQuestionCall(event.data.arguments)
+          const id = `q:${callId}`
+          const alreadyTracked = tracker.has(session.id, id)
+            || store.isIgnored(session.id, id)
+            || isContinued(session.id, callId)
+            || isQueued(session.id, callId)
+          if (
+            !alreadyTracked
+            && sessionTimedAskSchema.get(session.id) === true
+            && described !== null
+            && described.kind === 'question'
+            && hasValidTimedQuestions(event.data.arguments)
+          ) {
+            markTimedAsk(session.id, callId)
+          }
           watchQuestion(session.id, callId, {
-            id: `q:${callId}`,
+            id,
             kind: described?.kind ?? 'question',
             sessionId: session.id,
             // A payload we cannot parse still has to be watched, or a pending
@@ -1041,18 +1199,41 @@ export function apply(ctx: Context, config: Config): void {
         return
       }
       if (event.type === 'tool/result') {
-        const source = event.data.message?.source
-        const callId = source?.kind === 'tool' ? source.callId : undefined
+        const data = event.data as Record<string, unknown>
+        if (isTimedPendingToolResult(data)) {
+          // DSH 0.3 timed mode writes a non-error result when the timeout is
+          // reached; the question is still waiting for a user reply. Keep
+          // tracking (and its timer, pushes, and dismissal), but mark it
+          // continued and drop its callId from the anonymous-result FIFO so
+          // another tool's result cannot close this still-open question.
+          const pendingCallId = timedPendingCallId(data)
+          if (pendingCallId !== undefined) {
+            markContinued(session.id, pendingCallId)
+            removeQueued(session.id, pendingCallId)
+          }
+          return
+        }
+        const callId = toolResultCallId(data)
+        if (
+          callId !== undefined
+          && isOutcomeUnknownRepairToolResult(data)
+          && isTimedAsk(session.id, callId)
+        ) {
+          // DSH 0.3.0-rc.4 crash repair closes an unclosed timed ask as
+          // TOOL_OUTCOME_UNKNOWN, but the host still waits for the user's
+          // answer. Keep tracking, timer, and dismissal; detach from the
+          // anonymous-result FIFO just like a timed pending acknowledgement.
+          markContinued(session.id, callId)
+          removeQueued(session.id, callId)
+          return
+        }
         if (callId !== undefined) {
           const id = `q:${callId}`
+          clearTimedAsk(session.id, callId)
+          clearContinued(session.id, callId)
           tracker.stop(session.id, id)
           store.forget(session.id, id)
-          const queue = questionQueues.get(session.id)
-          if (queue !== undefined) {
-            const kept = queue.filter(entry => entry !== callId)
-            if (kept.length === 0) questionQueues.delete(session.id)
-            else if (kept.length !== queue.length) questionQueues.set(session.id, kept)
-          }
+          removeQueued(session.id, callId)
           return
         }
         // Fallback: no call identity on the result; assume FIFO completion order.
@@ -1064,11 +1245,25 @@ export function apply(ctx: Context, config: Config): void {
         const head = queue?.shift()
         if (head !== undefined && queue !== undefined) {
           const id = `q:${head}`
+          clearTimedAsk(session.id, head)
+          clearContinued(session.id, head)
           tracker.stop(session.id, id)
           store.forget(session.id, id)
           const kept = queue.filter(entry => entry !== head)
           if (kept.length === 0) questionQueues.delete(session.id)
           else questionQueues.set(session.id, kept)
+        }
+        return
+      }
+      if (event.type === 'user/message') {
+        const replyCallId = userQuestionReplyCallId(event.data as unknown as Record<string, unknown>)
+        if (replyCallId !== undefined) {
+          const id = `q:${replyCallId}`
+          clearTimedAsk(session.id, replyCallId)
+          clearContinued(session.id, replyCallId)
+          tracker.stop(session.id, id)
+          store.forget(session.id, id)
+          removeQueued(session.id, replyCallId)
         }
         return
       }
@@ -1109,7 +1304,7 @@ export function apply(ctx: Context, config: Config): void {
   ctx.inject(['webServer'], (wctx: Context) => {
     const web = wctx.webServer
 
-    wctx.effect(() => web.register({
+    wctx.effect(() => registerWatchdogRoute(web, {
       kind: 'exact',
       path: '/serverchan-watchdog/status',
       handler: async (req: IncomingMessage, res: ServerResponse) => {
@@ -1122,7 +1317,7 @@ export function apply(ctx: Context, config: Config): void {
       },
     }), 'serverchan-watchdog: status route')
 
-    wctx.effect(() => web.register({
+    wctx.effect(() => registerWatchdogRoute(web, {
       kind: 'exact',
       path: '/serverchan-watchdog/config',
       handler: async (req: IncomingMessage, res: ServerResponse) => {
@@ -1177,7 +1372,7 @@ export function apply(ctx: Context, config: Config): void {
       },
     }), 'serverchan-watchdog: config route')
 
-    wctx.effect(() => web.register({
+    wctx.effect(() => registerWatchdogRoute(web, {
       kind: 'exact',
       path: '/serverchan-watchdog/test',
       handler: async (req: IncomingMessage, res: ServerResponse) => {
@@ -1195,7 +1390,7 @@ export function apply(ctx: Context, config: Config): void {
       },
     }), 'serverchan-watchdog: test route')
 
-    wctx.effect(() => web.register({
+    wctx.effect(() => registerWatchdogRoute(web, {
       kind: 'exact',
       path: '/serverchan-watchdog/ignore',
       handler: async (req: IncomingMessage, res: ServerResponse) => {
@@ -1239,7 +1434,9 @@ export function apply(ctx: Context, config: Config): void {
               detail: restored.detail,
               startedAt: restored.startedAt,
             })
-            if (restored.kind !== 'approval') restoreQueued(restored.sessionId, restored.id.slice(2))
+            if (restored.kind !== 'approval' && !isContinued(restored.sessionId, restored.id.slice(2))) {
+              restoreQueued(restored.sessionId, restored.id.slice(2))
+            }
           }
           log.info(`restored ignored confirmation ${restored.id}`)
           sendJson(res, 200, snapshot())

@@ -1,5 +1,11 @@
 # 更新记录 / Changelog
 
+## 0.3.1（2026-12-20）
+
+- 适配 DSH 0.3.0-rc.4 的 `ask_user_question` 定时问答模式：超时返回 `pending` 结果或宿主崩溃修复写入 `TOOL_OUTCOME_UNKNOWN` 后，原生 `ask_user_question` 调用会继续计时和提醒（不覆盖 PTC 子调用），收到 `user-question-reply`、其他错误/取消结果或会话销毁时停止跟踪并清理对应的忽略记录；无调用 ID 的结果不会误关闭仍在等待的定时问题。 / Adapted to DSH 0.3.0-rc.4's `ask_user_question` timed mode: after a timeout `pending` result or a host crash-repair `TOOL_OUTCOME_UNKNOWN` result, native `ask_user_question` calls keep timing and alerting (PTC sub-calls are not covered) until a `user-question-reply`, other error/cancellation result, or session disposal stops tracking and clears the matching dismissal; anonymous results no longer close a timed question that is still waiting.
+- `session/created` 恢复流程整体隔离异常：日志读取、状态清理或写盘失败只记录警告，不再阻止宿主创建会话。 / Isolated the whole `session/created` recovery path: log-read, state-pruning, or disk-write failures now log a warning instead of vetoing session creation on the host.
+- 四条 HTTP 路由显式声明 `auth: 'required'`，并从客户端注入列表移除未使用的 `@deepseek-ai/dsh-client-runtime`。 / Declared `auth: 'required'` on all four HTTP routes and removed the unused `@deepseek-ai/dsh-client-runtime` client injection.
+
 ## 0.3.0（2026-12-11）
 
 - 支持 Server酱 Max 的 `scx-` SendKey。保存后可在设置中发送测试推送。

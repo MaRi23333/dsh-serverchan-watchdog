@@ -329,7 +329,9 @@ export interface SessionEventView {
  * Read a session's durable log in a way that works on both current DSH
  * (`snapshotEvents()`, 0.1.2+) and the older `session.events` array.
  * Constructor-seeded history is never published on `session/event`, so
- * recovery has to read the log — this is that read.
+ * recovery has to read the log — this is that read. In DSH 0.3.0-rc.4
+ * `snapshotEvents()` is marked `@deprecated`, but the synchronous interface
+ * still works; migrating to the replacement API is left for a later window.
  * @param session - a live Session-like object, or anything else (returns []).
  */
 export function readSessionLog(session: unknown): readonly SessionEventView[] {
@@ -354,6 +356,190 @@ export interface PendingSeed {
   sessionId: string
   detail: string
   startedAt: number
+  /** Set when a DSH 0.3 timed `tool/result` kept this question open; only present when true. */
+  continued?: boolean
+}
+
+/** Non-null, non-array object check shared by the event-shape predicates. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+/**
+ * Match the host's question-list validation before treating an interrupted
+ * timed ask as a surviving prompt. The tool call can be logged before the
+ * host validates its arguments, so display-oriented parsing alone is not
+ * evidence that a question exists for the user to answer.
+ */
+export function hasValidTimedQuestions(rawArguments: string): boolean {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawArguments)
+  } catch {
+    return false
+  }
+  if (!isRecord(parsed) || !Array.isArray(parsed.questions) || parsed.questions.length === 0) return false
+  return parsed.questions.every(question =>
+    isRecord(question)
+    && typeof question.id === 'string'
+    && typeof question.question === 'string'
+    && (question.header === undefined || typeof question.header === 'string')
+    && (question.multi_select === undefined || typeof question.multi_select === 'boolean')
+    && (question.options === undefined || (Array.isArray(question.options) && question.options.every(option =>
+      isRecord(option)
+      && typeof option.label === 'string'
+      && (option.description === undefined || typeof option.description === 'string'),
+    ))),
+  )
+}
+
+/**
+ * Whether a `request/header` event advertises the DSH 0.3 `ask_user_question`
+ * timed schema. The header lists the tool schemas assembled for the request;
+ * the timed variant adds a `timeout` property to the `ask_user_question`
+ * parameters. A later header without that property returns to legacy mode.
+ */
+export function isTimedAskHeaderEvent(data: Record<string, unknown>): boolean {
+  const header = data['header']
+  if (!isRecord(header)) return false
+  const tools = header['tools']
+  if (!Array.isArray(tools)) return false
+  return tools.some(tool =>
+    isRecord(tool)
+    && tool['name'] === 'ask_user_question'
+    && isRecord(tool['parameters'])
+    && isRecord(tool['parameters']['properties'])
+    && Object.hasOwn(tool['parameters']['properties'], 'timeout'),
+  )
+}
+
+/**
+ * Call id on a `tool/result`, or undefined when the live handler falls through
+ * to the question FIFO. Reads `message.source.callId` for tool results and
+ * falls back to the DSH 0.3 top-level `message.toolCallId`. Non-string or
+ * empty values are treated as missing so recovery and the live path agree on
+ * which results are anonymous.
+ */
+export function toolResultCallId(data: Record<string, unknown>): string | undefined {
+  const message = data['message'] as {
+    source?: { kind?: unknown; callId?: unknown }
+    toolCallId?: unknown
+  } | undefined
+  const source = message?.source
+  if (source?.kind === 'tool' && typeof source.callId === 'string' && source.callId !== '') return source.callId
+  if (typeof message?.toolCallId === 'string' && message.toolCallId !== '') return message.toolCallId
+  return undefined
+}
+
+/** Parse the JSON text block of a `tool/result` message when it is an object. */
+function timedPendingPayload(data: Record<string, unknown>): Record<string, unknown> | undefined {
+  const message = data['message'] as { content?: unknown } | undefined
+  const content = message?.content
+  if (!Array.isArray(content)) return undefined
+  const block = content.find(entry =>
+    entry !== null
+    && typeof entry === 'object'
+    && (entry as { type?: unknown }).type === 'text'
+    && typeof (entry as { text?: unknown }).text === 'string',
+  ) as { text: string } | undefined
+  if (block === undefined) return undefined
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(block.text)
+  } catch {
+    return undefined
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+  return parsed as Record<string, unknown>
+}
+
+/**
+ * Whether a `tool/result` is the DSH 0.3 `ask_user_question` `mode: timed`
+ * timeout acknowledgement: a non-error result whose text block is
+ * `{"pending":true,"callId":"...","message":"..."}`. The question stays open
+ * after this result and is closed later by a `user/message` reply event.
+ */
+export function isTimedPendingToolResult(data: Record<string, unknown>): boolean {
+  if (data['error'] !== undefined) return false
+  const message = data['message'] as { isError?: unknown } | undefined
+  if (message?.isError === true) return false
+  const parsed = timedPendingPayload(data)
+  if (parsed === undefined || parsed['pending'] !== true) return false
+  const payloadCallId = parsed['callId']
+  if (payloadCallId !== undefined) {
+    if (typeof payloadCallId !== 'string' || payloadCallId === '') return false
+    const resultCallId = toolResultCallId(data)
+    if (resultCallId !== undefined && resultCallId !== payloadCallId) return false
+  }
+  return true
+}
+
+/**
+ * Call id of a timed `ask_user_question` timeout acknowledgement, shared by
+ * recovery and the live handler. Prefers the result/source call id and falls
+ * back to the callId carried inside the pending JSON payload; returns
+ * undefined for non-pending or error results and when no call id is present.
+ */
+export function timedPendingCallId(data: Record<string, unknown>): string | undefined {
+  if (!isTimedPendingToolResult(data)) return undefined
+  const resultCallId = toolResultCallId(data)
+  if (resultCallId !== undefined) return resultCallId
+  const payloadCallId = timedPendingPayload(data)?.['callId']
+  return typeof payloadCallId === 'string' && payloadCallId !== '' ? payloadCallId : undefined
+}
+
+/**
+ * Call id of a `user/message` that closes a timed `ask_user_question`:
+ * `source.kind === 'user-question-reply'` with a non-empty callId and an
+ * answered/cancelled/unspecified outcome. Other messages return undefined.
+ */
+export function userQuestionReplyCallId(data: Record<string, unknown>): string | undefined {
+  const source = data['source']
+  if (source === null || typeof source !== 'object' || Array.isArray(source)) return undefined
+  const record = source as Record<string, unknown>
+  if (record['kind'] !== 'user-question-reply') return undefined
+  const callId = record['callId']
+  if (typeof callId !== 'string' || callId === '') return undefined
+  const outcome = record['outcome']
+  if (outcome !== undefined && outcome !== 'answered' && outcome !== 'cancelled') return undefined
+  return callId
+}
+
+/**
+ * Whether a `tool/result` is the DSH 0.3.0-rc.4 crash-repair result for a call
+ * the host never closed before restarting: `ToolOutcomeUnknownError` with
+ * code `TOOL_OUTCOME_UNKNOWN`, `message.isError === true`, a usable call id,
+ * and agreeing `source.callId` / `message.toolCallId` when both are present.
+ */
+export function isOutcomeUnknownRepairToolResult(data: Record<string, unknown>): boolean {
+  const error = data['error']
+  if (!isRecord(error)) return false
+  if (error['code'] !== 'TOOL_OUTCOME_UNKNOWN' || error['name'] !== 'ToolOutcomeUnknownError') return false
+  const message = data['message']
+  if (!isRecord(message) || message['isError'] !== true) return false
+  if (toolResultCallId(data) === undefined) return false
+  const source = message['source']
+  if (isRecord(source) && source['kind'] === 'tool') {
+    const sourceCallId = source['callId']
+    const messageCallId = message['toolCallId']
+    if (
+      typeof sourceCallId === 'string'
+      && sourceCallId !== ''
+      && typeof messageCallId === 'string'
+      && messageCallId !== ''
+      && sourceCallId !== messageCallId
+    ) return false
+  }
+  return true
+}
+
+/** Full recovery result: pending seeds plus the session's timed-ask schema state. */
+export interface RecoveredSessionState {
+  seeds: PendingSeed[]
+  /** Whether the last `request/header` in the log advertised the timed ask schema. */
+  timedAskSchema: boolean
+  /** Ordinary `ask_user_question` callIds opened under the timed schema and still open. */
+  timedAskCallIds: Set<string>
 }
 
 /**
@@ -363,10 +549,21 @@ export interface PendingSeed {
  *
  * Includes:
  *  - `tool/call` of `ask_user_question` / `exit_plan_mode` without a matching
- *    `tool/result` (paired by `message.source.callId`);
+ *    closing `tool/result` (paired by `message.source.callId` or
+ *    `message.toolCallId`);
  *  - the same calls consumed by a `tool/result` that carries no call id,
  *    in FIFO order, matching the live session handler;
+ *  - DSH 0.3 `mode: timed` acknowledgements (`pending: true`), which keep the
+ *    question open until a `user/message` `user-question-reply` closes it;
+ *  - DSH 0.3.0-rc.4 crash-repair `TOOL_OUTCOME_UNKNOWN` results for ordinary
+ *    `ask_user_question` calls that were opened under the timed schema, which
+ *    keep the question open the same way;
  *  - `approval/asked` without a matching `approval/decided` (paired by id).
+ *
+ * DSH 0.3 timed-mode coverage applies to native `ask_user_question` calls
+ * (both normal `pending` responses and host crash-repair `TOOL_OUTCOME_UNKNOWN`
+ * results). PTC (`tool/ptc-dispatch`) sub-calls are not covered: their calls
+ * are not tracked by `tool/call` in this log.
  *
  * An unanswered ask is by definition not yet answered, so an unclosed pair
  * here is the ask still waiting — with one caveat: if the host died between
@@ -380,31 +577,31 @@ export interface PendingSeed {
  *
  * @param events - the session's events in log order.
  * @param sessionId - session identity for the seeds.
- * @returns seeds to start, in log order.
+ * @returns pending seeds and the timed-ask schema state to carry into live handling.
  */
-/**
- * Call id on a `tool/result`, or undefined when the live handler falls through
- * to the question FIFO. A non-string call id is treated as missing so recovery
- * and the live path agree on which results are anonymous.
- */
-function toolResultCallId(data: Record<string, unknown>): string | undefined {
-  const message = data['message'] as { source?: { kind?: unknown; callId?: unknown } } | undefined
-  const source = message?.source
-  if (source?.kind !== 'tool') return undefined
-  return typeof source.callId === 'string' ? source.callId : undefined
-}
-
-export function recoverPending(
+export function recoverSessionState(
   events: readonly SessionEventView[],
   sessionId: string,
-): PendingSeed[] {
+): RecoveredSessionState {
   /** Still-open seeds in log order. Question calls are the FIFO; approvals sit among them and are never shifted by an anonymous result. */
   const open: PendingSeed[] = []
   const closedQuestions = new Set<string>()
   const closedApprovals = new Set<string>()
+  /**
+   * Questions whose timed `tool/result` only acknowledged that the prompt is
+   * still waiting. Anonymous results must skip them so another tool's result
+   * cannot close a question that is still open.
+   */
+  const continuedQuestions = new Set<string>()
+  /** Whether the latest `request/header` advertised the timed `ask_user_question` schema. */
+  let timedAskSchema = false
+  /** Ordinary timed-schema `ask_user_question` calls that are still open. */
+  const timedAskCalls = new Set<string>()
 
   const closeQuestion = (callId: string): void => {
     closedQuestions.add(callId)
+    continuedQuestions.delete(callId)
+    timedAskCalls.delete(callId)
     // A replay may have appended the same call more than once. Closing it
     // drops every copy; leaving one would look still pending.
     for (let index = open.length - 1; index >= 0; index -= 1) {
@@ -415,26 +612,63 @@ export function recoverPending(
 
   for (const event of events) {
     const data = event.data
-    if (event.type === 'tool/call') {
+    if (event.type === 'request/header') {
+      timedAskSchema = isTimedAskHeaderEvent(data)
+    } else if (event.type === 'tool/call') {
       const name = data['name']
       if (name !== 'ask_user_question' && name !== 'exit_plan_mode') continue
       const callId = data['callId']
       if (typeof callId !== 'string') continue
       if (closedQuestions.has(callId)) continue
       // Same call replayed before its result is still one open ask. Keep the
-      // first copy so a single result cannot leave a duplicate seed behind.
+      // first copy (and its continued/timed markers) so a single result
+      // cannot leave a duplicate seed behind.
       if (open.some(seed => seed.id === `q:${callId}`)) continue
+      const rawArguments = typeof data['arguments'] === 'string' ? data['arguments'] : ''
+      const described = name === 'ask_user_question' ? describeQuestionCall(rawArguments) : null
+      const kind: PendingKind = name === 'exit_plan_mode'
+        ? 'plan-review'
+        : (described?.kind ?? 'question')
       open.push({
         id: `q:${callId}`,
-        kind: name === 'exit_plan_mode' ? 'plan-review' : 'question',
+        kind,
         sessionId,
         detail: name === 'exit_plan_mode'
-          ? describeExitPlanCall(typeof data['arguments'] === 'string' ? data['arguments'] : '')
-          : (describeQuestionCall(typeof data['arguments'] === 'string' ? data['arguments'] : '')?.detail
-            ?? '问答（请打开界面查看）'),
+          ? describeExitPlanCall(rawArguments)
+          : (described?.detail ?? '问答（请打开界面查看）'),
         startedAt: event.time ?? Date.now(),
       })
+      if (
+        name === 'ask_user_question'
+        && timedAskSchema
+        && described !== null
+        && kind === 'question'
+        && hasValidTimedQuestions(rawArguments)
+      ) {
+        timedAskCalls.add(callId)
+      }
     } else if (event.type === 'tool/result') {
+      if (isTimedPendingToolResult(data)) {
+        // The host acknowledged the timed wait; the question is still open.
+        // Mark it continued so an anonymous result for another tool does not
+        // consume its FIFO slot.
+        const callId = timedPendingCallId(data)
+        if (callId !== undefined) continuedQuestions.add(callId)
+        continue
+      }
+      if (isOutcomeUnknownRepairToolResult(data)) {
+        const callId = toolResultCallId(data)
+        if (
+          callId !== undefined
+          && timedAskCalls.has(callId)
+          && open.some(seed => seed.kind === 'question' && seed.id === `q:${callId}`)
+        ) {
+          // The host repaired an unclosed timed ask after a crash; the
+          // underlying question is still waiting for a reply.
+          continuedQuestions.add(callId)
+          continue
+        }
+      }
       const callId = toolResultCallId(data)
       if (callId !== undefined) {
         // Same as the live path: an identified result closes that call even
@@ -444,11 +678,17 @@ export function recoverPending(
         continue
       }
       // No call id. The live handler shifts the oldest open question,
-      // including an ignored placeholder. Do that here so recovery does not
-      // rebuild a tombstone for a question this result already answered.
-      const index = open.findIndex(seed => seed.kind !== 'approval')
+      // including an ignored placeholder, but skips questions whose timed
+      // prompt is still pending. Do that here so recovery does not rebuild a
+      // tombstone for a question this result already answered.
+      const index = open.findIndex(seed =>
+        seed.kind !== 'approval' && !continuedQuestions.has(seed.id.slice(2)),
+      )
       const consumed = index >= 0 ? open[index] : undefined
       if (consumed !== undefined) closeQuestion(consumed.id.slice(2))
+    } else if (event.type === 'user/message') {
+      const callId = userQuestionReplyCallId(data)
+      if (callId !== undefined) closeQuestion(callId)
     } else if (event.type === 'approval/asked') {
       const id = data['id']
       if (typeof id !== 'string') continue
@@ -472,5 +712,30 @@ export function recoverPending(
       }
     }
   }
-  return open
+  for (const seed of open) {
+    if (seed.kind !== 'approval' && continuedQuestions.has(seed.id.slice(2))) seed.continued = true
+  }
+  const timedAskCallIds = new Set<string>()
+  for (const callId of timedAskCalls) {
+    if (open.some(seed => seed.kind === 'question' && seed.id === `q:${callId}`)) timedAskCallIds.add(callId)
+  }
+  return { seeds: open, timedAskSchema, timedAskCallIds }
+}
+
+/**
+ * Fold a session log and recover interactions still awaiting a human answer.
+ * Thin wrapper over {@link recoverSessionState} returning only the seeds;
+ * DSH 0.3 timed mode covers native `ask_user_question` calls (normal `pending`
+ * and crash-repair `TOOL_OUTCOME_UNKNOWN`), not PTC (`tool/ptc-dispatch`)
+ * sub-calls.
+ *
+ * @param events - the session's events in log order.
+ * @param sessionId - session identity for the seeds.
+ * @returns seeds to start, in log order.
+ */
+export function recoverPending(
+  events: readonly SessionEventView[],
+  sessionId: string,
+): PendingSeed[] {
+  return recoverSessionState(events, sessionId).seeds
 }

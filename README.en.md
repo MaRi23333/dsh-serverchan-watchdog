@@ -7,7 +7,7 @@
 [![CI](https://github.com/MaRi23333/dsh-serverchan-watchdog/actions/workflows/ci.yml/badge.svg)](https://github.com/MaRi23333/dsh-serverchan-watchdog/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/dsh-serverchan-watchdog)](https://www.npmjs.com/package/dsh-serverchan-watchdog)
 ![Node.js 22+](https://img.shields.io/badge/Node.js-22%2B-43853d)
-![DeepSeek Harness 0.2.0-rc.2](https://img.shields.io/badge/DeepSeek_Harness-0.2.0--rc.2-4d6bfe)
+![DeepSeek Harness 0.2 / 0.3](https://img.shields.io/badge/DeepSeek_Harness-0.2%20%2F%200.3-4d6bfe)
 [![Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
 ![Unofficial](https://img.shields.io/badge/status-unofficial-lightgrey)
 
@@ -44,7 +44,7 @@ The default threshold is five minutes and one successful alert per interaction. 
 
 ## Host and desktop compatibility
 
-This version targets DSH `0.2.0-rc.2` and its matching desktop client. The developer confirmed the plugin loads after migration. Configure notifications in desktop settings, then trigger a reminder and check that it reaches your phone. Alerts have no link by default. If you set the link to `dsh://open`, test it on a computer with DSH installed. Tapping it on a phone cannot open DSH on your computer.
+This version supports ordinary timed user questions on DSH `0.3.0-rc.4` and retains legacy question and approval reminders. Timed questions from PTC subcalls are outside this reminder scope. Configure notifications in desktop settings, then trigger a reminder and check that it reaches your phone. Alerts have no link by default. If you set the link to `dsh://open`, test it on a computer with DSH installed. Tapping it on a phone cannot open DSH on your computer.
 
 **0.2.2** updates the HTTP dependency Undici to `7.30.1`, including upstream security fixes, without changing reminder behavior or existing configuration. The earlier `0.2.1` update added Ignore / Restore alerts for stuck confirmations. Ignoring takes effect immediately, survives a restart, and affects only that item in its session; it does not approve or answer the original request. Existing settings drafts are neither saved nor discarded by these actions. See [CHANGELOG.md](./CHANGELOG.md) for the full update.
 

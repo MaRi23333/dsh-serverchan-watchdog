@@ -7,7 +7,7 @@
 [![CI](https://github.com/MaRi23333/dsh-serverchan-watchdog/actions/workflows/ci.yml/badge.svg)](https://github.com/MaRi23333/dsh-serverchan-watchdog/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/dsh-serverchan-watchdog)](https://www.npmjs.com/package/dsh-serverchan-watchdog)
 ![Node.js 22+](https://img.shields.io/badge/Node.js-22%2B-43853d)
-![DeepSeek Harness 0.2.0-rc.2](https://img.shields.io/badge/DeepSeek_Harness-0.2.0--rc.2-4d6bfe)
+![DeepSeek Harness 0.2 / 0.3](https://img.shields.io/badge/DeepSeek_Harness-0.2%20%2F%200.3-4d6bfe)
 [![Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
 ![Unofficial](https://img.shields.io/badge/status-unofficial-lightgrey)
 
@@ -44,7 +44,7 @@
 
 ## 宿主与桌面端兼容
 
-本版面向 DSH `0.2.0-rc.2` 和同版本桌面客户端。开发者已在迁移后确认插件可加载。可以在桌面设置页配置推送，按下方「第一次收到提醒」在手机上收一条。通知默认不带链接；如果填了 `dsh://open`，请在装有 DSH 的电脑上测试能否打开客户端。手机不能用它远程唤起电脑。
+本版适配 DSH `0.3.0-rc.4` 的普通 timed 用户问答，并保留旧版普通问答和审批提醒。PTC 子调用的 timed 问答不在该提醒范围内。可以在桌面设置页配置推送，按下方「第一次收到提醒」在手机上收一条。通知默认不带链接；如果填了 `dsh://open`，请在装有 DSH 的电脑上测试能否打开客户端。手机不能用它远程唤起电脑。
 
 **0.2.2** 将网络请求依赖 Undici 升级到 `7.30.1`，包含上游安全修复，提醒逻辑与现有配置不变。此前 `0.2.1` 新增卡住确认的「忽略 / 恢复提醒」：忽略立即生效、重启后保留，只影响所选会话中的那一项，不会批准或回答原来的确认。已有配置草稿不会因此保存或丢失。完整变更见 [CHANGELOG.md](./CHANGELOG.md)。
 
