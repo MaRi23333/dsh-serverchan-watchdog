@@ -11,6 +11,8 @@
 [![Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
 ![Unofficial](https://img.shields.io/badge/status-unofficial-lightgrey)
 
+![Anthropic | Boycott](https://img.shields.io/badge/Anthropic-Boycott-c82026.svg?style=flat&labelColor=404040) ![Claude | Not Welcome](https://img.shields.io/badge/Claude-Not%20Welcome-c82026.svg?style=flat-square&labelColor=404040) ![AI Research | Freedom First](https://img.shields.io/badge/AI%20Research-Freedom%20First-168039.svg?style=flat-square&labelColor=404040)
+
 When an approval, plan review, or `ask_user_question` response remains pending past the configured threshold, this plugin sends a mobile alert through ServerChan from the DeepSeek Harness (DSH) host—even with the browser closed.
 
 > `dsh-serverchan-watchdog` is an independently developed community plugin. It is not affiliated with, sponsored by, or endorsed by ServerChan or DeepSeek Harness; their names are used only to identify compatible services.
