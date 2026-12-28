@@ -13,7 +13,8 @@
  * browser connected at all: pending asks are held by the host (api-proxy)
  * regardless of mux subscribers, and approval/decided answers end the watch.
  *
- * Routes (loopback-only; write routes also require JSON + loopback Origin):
+ * Routes (loopback-only; write routes also require JSON + loopback Origin;
+ * when the host supplies a caller Peer, its principal must be the owner):
  *   GET  /serverchan-watchdog/status  effective config summary + active pending and ignored lists
  *   GET  /serverchan-watchdog/config  editable settings view (never the key)
  *   POST /serverchan-watchdog/config  { sendkey?, clearKey?, thresholdMinutes?, repeatMinutes?, proxy? }
@@ -776,6 +777,37 @@ function requestHost(req: IncomingMessage): string | null {
   }
 }
 
+/**
+ * Minimal view of the host's caller PeerScope: only the principal kind is
+ * read, so the plugin stays compatible with hosts that pass no Peer at all.
+ */
+interface WatchdogPeer {
+  readonly principal?: { readonly kind?: unknown } | null
+}
+
+/**
+ * Require the host owner when the host supplies a caller Peer. Older hosts
+ * call the route handler with two arguments; `peer === undefined` stays
+ * allowed so those hosts and existing direct route calls keep working.
+ * Non-owner principals receive a structured 403 without any settings data.
+ */
+function guardOwner(peer: unknown, res: ServerResponse): boolean {
+  if (peer === undefined) return true
+  if (peer !== null && typeof peer === 'object' && !Array.isArray(peer)) {
+    const principal = (peer as WatchdogPeer).principal
+    if (
+      principal !== null
+      && typeof principal === 'object'
+      && !Array.isArray(principal)
+      && principal.kind === 'owner'
+    ) {
+      return true
+    }
+  }
+  sendJson(res, 403, { ok: false, error: 'forbidden', message: 'owner access required' })
+  return false
+}
+
 function guardLoopback(req: IncomingMessage, res: ServerResponse): boolean {
   if (!isLoopback(req.socket.remoteAddress) || requestHost(req) === null) {
     sendJson(res, 403, { ok: false, error: 'forbidden' })
@@ -823,7 +855,11 @@ function guardWrite(req: IncomingMessage, res: ServerResponse): boolean {
  * requirement on a named route type and let the structural subtype satisfy
  * `web.register` without widening the shared host dependency.
  */
-type WatchdogWebRoute = Parameters<Context['webServer']['register']>[0] & { auth: 'required' }
+type WatchdogWebRoute = Omit<Parameters<Context['webServer']['register']>[0], 'handler'> & {
+  auth: 'required'
+  /** DSH 0.4 passes the caller's PeerScope as an optional third argument. */
+  handler: (req: IncomingMessage, res: ServerResponse, peer?: WatchdogPeer) => void | Promise<void>
+}
 
 function registerWatchdogRoute(
   web: Pick<Context['webServer'], 'register'>,
@@ -1307,7 +1343,8 @@ export function apply(ctx: Context, config: Config): void {
     wctx.effect(() => registerWatchdogRoute(web, {
       kind: 'exact',
       path: '/serverchan-watchdog/status',
-      handler: async (req: IncomingMessage, res: ServerResponse) => {
+      handler: async (req: IncomingMessage, res: ServerResponse, peer?: WatchdogPeer) => {
+        if (!guardOwner(peer, res)) return
         if (req.method !== 'GET') {
           sendJson(res, 405, { ok: false, error: 'method-not-allowed' })
           return
@@ -1320,7 +1357,8 @@ export function apply(ctx: Context, config: Config): void {
     wctx.effect(() => registerWatchdogRoute(web, {
       kind: 'exact',
       path: '/serverchan-watchdog/config',
-      handler: async (req: IncomingMessage, res: ServerResponse) => {
+      handler: async (req: IncomingMessage, res: ServerResponse, peer?: WatchdogPeer) => {
+        if (!guardOwner(peer, res)) return
         if (req.method === 'GET') {
           if (!guardLoopback(req, res)) return
           sendJson(res, 200, { ok: true, ...editableView(config, store) })
@@ -1375,7 +1413,8 @@ export function apply(ctx: Context, config: Config): void {
     wctx.effect(() => registerWatchdogRoute(web, {
       kind: 'exact',
       path: '/serverchan-watchdog/test',
-      handler: async (req: IncomingMessage, res: ServerResponse) => {
+      handler: async (req: IncomingMessage, res: ServerResponse, peer?: WatchdogPeer) => {
+        if (!guardOwner(peer, res)) return
         if (req.method !== 'POST') {
           sendJson(res, 405, { ok: false, error: 'method-not-allowed' })
           return
@@ -1393,7 +1432,8 @@ export function apply(ctx: Context, config: Config): void {
     wctx.effect(() => registerWatchdogRoute(web, {
       kind: 'exact',
       path: '/serverchan-watchdog/ignore',
-      handler: async (req: IncomingMessage, res: ServerResponse) => {
+      handler: async (req: IncomingMessage, res: ServerResponse, peer?: WatchdogPeer) => {
+        if (!guardOwner(peer, res)) return
         if (req.method !== 'POST') {
           sendJson(res, 405, { ok: false, error: 'method-not-allowed' })
           return
@@ -1479,5 +1519,5 @@ export function apply(ctx: Context, config: Config): void {
 }
 
 // Test surface: the store, guards, and the pusher are unit-tested directly.
-export { StoreError, SettingsStore, guardLoopback, guardWrite, sendPush }
-export type { StorePatch, PushResult }
+export { StoreError, SettingsStore, guardLoopback, guardWrite, guardOwner, sendPush }
+export type { StorePatch, PushResult, WatchdogPeer }

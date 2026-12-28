@@ -12,7 +12,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { Readable } from 'node:stream'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { getGlobalDispatcher, MockAgent } from 'undici'
-import { apply, StoreError, SettingsStore, guardLoopback, guardWrite, pushDesp, sendPush, type Config, type EffectiveSettings } from '../src/index.ts'
+import { apply, StoreError, SettingsStore, guardLoopback, guardWrite, guardOwner, pushDesp, sendPush, type Config, type EffectiveSettings } from '../src/index.ts'
 import { postPendingAction } from '../src/client/api.ts'
 
 function tempDir(): string {
@@ -258,6 +258,46 @@ test('guardLoopback normalizes IPv4-mapped IPv6 and rejects LAN peers', () => {
   assert.equal(guardLoopback(fakeReq(undefined, {}), fakeRes), false)
   assert.equal(guardLoopback(fakeReq('127.0.0.1', { host: 'evil.example' }), fakeRes), false)
   assert.equal(guardLoopback(fakeReq('127.0.0.1', {}), fakeRes), false)
+})
+
+function responseCapture(): { res: ServerResponse; status: () => number; json: () => Record<string, unknown> } {
+  let status = 0
+  let raw = ''
+  const res = {
+    writeHead(code: number) { status = code },
+    end(payload?: string) { raw = payload ?? '' },
+  } as unknown as ServerResponse
+  return {
+    res,
+    status: () => status,
+    json: () => raw === '' ? {} : JSON.parse(raw) as Record<string, unknown>,
+  }
+}
+
+test('guardOwner allows absent peers and only owner principals', () => {
+  const forbidden = { ok: false, error: 'forbidden', message: 'owner access required' }
+  assert.equal(guardOwner(undefined, fakeRes), true)
+  const owner = responseCapture()
+  assert.equal(guardOwner({ principal: { kind: 'owner' } }, owner.res), true)
+  assert.equal(owner.status(), 0)
+
+  for (const peer of [
+    { principal: { kind: 'share-viewer', shareId: 'share-1' } },
+    null,
+    {},
+    { principal: null },
+    { principal: {} },
+    { principal: { kind: 'guest' } },
+    { principal: { kind: 'OWNER' } },
+    [],
+    'owner',
+    { principal: [] },
+  ]) {
+    const denied = responseCapture()
+    assert.equal(guardOwner(peer, denied.res), false, JSON.stringify(peer))
+    assert.equal(denied.status(), 403, JSON.stringify(peer))
+    assert.deepEqual(denied.json(), forbidden, JSON.stringify(peer))
+  }
 })
 
 test('guardWrite requires loopback + JSON + same-origin Host match', () => {
@@ -584,7 +624,7 @@ test('sendPush classifies upstream 5xx as retryable but rate limits as terminal'
   assert.equal(redirectResult.outcome, 'terminal-failure')
 })
 
-type RouteHandler = (req: IncomingMessage, res: ServerResponse) => Promise<void>
+type RouteHandler = (req: IncomingMessage, res: ServerResponse, peer?: unknown) => Promise<void>
 
 interface RegisteredRoute {
   kind?: unknown
@@ -651,6 +691,7 @@ async function callRoute(
   method: string,
   body?: string,
   remoteAddress = '127.0.0.1',
+  peer?: unknown,
 ): Promise<{ status: number, json: Record<string, unknown> }> {
   const handler = routes.get(path)
   assert.ok(handler, path)
@@ -669,7 +710,7 @@ async function callRoute(
     writeHead(code: number) { status = code },
     end(payload?: string) { raw = payload ?? '' },
   } as unknown as ServerResponse
-  await handler(req as unknown as IncomingMessage, res)
+  await handler(req as unknown as IncomingMessage, res, peer)
   return { status, json: raw === '' ? {} : JSON.parse(raw) as Record<string, unknown> }
 }
 
@@ -1534,6 +1575,127 @@ test('the ignore route rejects bad ids, unknown rows, and non-loopback peers', a
 
     const method = await callRoute(mount.routes, '/serverchan-watchdog/ignore', 'GET')
     assert.equal(method.status, 405)
+  } finally {
+    mount.cleanup()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('all watchdog routes reject non-owner peers before any side effect', async () => {
+  const dir = tempDir()
+  const dispatcher = getGlobalDispatcher()
+  assert.ok(dispatcher instanceof MockAgent)
+  const pushes: string[] = []
+  dispatcher.get('https://sctapi.ftqq.com').intercept({
+    path: '/SCTownergate.send',
+    method: 'POST',
+  }).reply(200, () => {
+    pushes.push('push')
+    return JSON.stringify({ code: 0 })
+  }).persist()
+  new SettingsStore(dir).update({ sendkey: 'SCTownergate', thresholdMinutes: 5, repeatMinutes: 0 })
+  const mount = mountHost(dir)
+  const viewer = { principal: { kind: 'share-viewer', shareId: 's1' } }
+  const owner = { principal: { kind: 'owner' } }
+  const forbidden = { ok: false, error: 'forbidden', message: 'owner access required' }
+  const session = { id: 'sess-owner-gate', snapshotEvents: () => [] as unknown[] }
+  try {
+    mount.emit('session/created', session)
+    mount.emit('session/event', session, askCallEvent('owner-gate-1'))
+    mount.emit('session/event', session, askCallEvent('owner-gate-2'))
+
+    // The owner ignores one confirmation; the other stays pending.
+    const ignoredByOwner = await callRoute(
+      mount.routes,
+      '/serverchan-watchdog/ignore',
+      'POST',
+      JSON.stringify({ sessionId: session.id, id: 'q:owner-gate-1' }),
+      '127.0.0.1',
+      owner,
+    )
+    assert.equal(ignoredByOwner.status, 200)
+    assert.deepEqual(idsOf(ignoredByOwner.json['pending']), ['q:owner-gate-2'])
+    assert.deepEqual(idsOf(ignoredByOwner.json['ignored']), ['q:owner-gate-1'])
+    const storedBefore = readFileSync(join(dir, 'state.json'), 'utf8')
+
+    // A non-owner is refused with the structured body on every route and
+    // method, before method checks, body parsing, or any side effect.
+    for (const [path, method, body] of [
+      ['/serverchan-watchdog/status', 'GET', undefined],
+      ['/serverchan-watchdog/status', 'POST', '{}'],
+      ['/serverchan-watchdog/config', 'GET', undefined],
+      ['/serverchan-watchdog/config', 'POST', JSON.stringify({ thresholdMinutes: 99 })],
+      ['/serverchan-watchdog/test', 'POST', '{}'],
+      ['/serverchan-watchdog/test', 'GET', undefined],
+      ['/serverchan-watchdog/ignore', 'POST', JSON.stringify({ sessionId: session.id, id: 'q:owner-gate-2' })],
+      ['/serverchan-watchdog/ignore', 'POST', JSON.stringify({ sessionId: session.id, id: 'q:owner-gate-1', restore: true })],
+    ] as Array<[string, string, string | undefined]>) {
+      const result = await callRoute(mount.routes, path, method, body, '127.0.0.1', viewer)
+      assert.equal(result.status, 403, `${method} ${path}`)
+      assert.deepEqual(result.json, forbidden, `${method} ${path}`)
+    }
+    assert.equal(readFileSync(join(dir, 'state.json'), 'utf8'), storedBefore)
+    assert.equal(new SettingsStore(dir).thresholdMinutes, 5)
+    assert.equal(pushes.length, 0)
+    const afterDenied = await callRoute(mount.routes, '/serverchan-watchdog/status', 'GET', undefined, '127.0.0.1', owner)
+    assert.deepEqual(idsOf(afterDenied.json['pending']), ['q:owner-gate-2'])
+    assert.deepEqual(idsOf(afterDenied.json['ignored']), ['q:owner-gate-1'])
+
+    // The owner passes all four routes.
+    const ownerStatus = await callRoute(mount.routes, '/serverchan-watchdog/status', 'GET', undefined, '127.0.0.1', owner)
+    assert.equal(ownerStatus.status, 200)
+    assert.equal(ownerStatus.json['ok'], true)
+    const ownerConfigGet = await callRoute(mount.routes, '/serverchan-watchdog/config', 'GET', undefined, '127.0.0.1', owner)
+    assert.equal(ownerConfigGet.status, 200)
+    assert.equal(ownerConfigGet.json['ok'], true)
+    const ownerConfigPost = await callRoute(
+      mount.routes,
+      '/serverchan-watchdog/config',
+      'POST',
+      JSON.stringify({ thresholdMinutes: 8 }),
+      '127.0.0.1',
+      owner,
+    )
+    assert.equal(ownerConfigPost.status, 200)
+    assert.equal(ownerConfigPost.json['thresholdMinutes'], 8)
+    const ownerTest = await callRoute(mount.routes, '/serverchan-watchdog/test', 'POST', '{}', '127.0.0.1', owner)
+    assert.equal(ownerTest.status, 200)
+    assert.equal(ownerTest.json['ok'], true)
+    assert.equal(pushes.length, 1)
+    const ownerIgnore = await callRoute(
+      mount.routes,
+      '/serverchan-watchdog/ignore',
+      'POST',
+      JSON.stringify({ sessionId: session.id, id: 'q:owner-gate-2' }),
+      '127.0.0.1',
+      owner,
+    )
+    assert.equal(ownerIgnore.status, 200)
+    assert.deepEqual(idsOf(ownerIgnore.json['ignored']).sort(), ['q:owner-gate-1', 'q:owner-gate-2'])
+    const ownerRestore = await callRoute(
+      mount.routes,
+      '/serverchan-watchdog/ignore',
+      'POST',
+      JSON.stringify({ sessionId: session.id, id: 'q:owner-gate-1', restore: true }),
+      '127.0.0.1',
+      owner,
+    )
+    assert.equal(ownerRestore.status, 200)
+    assert.deepEqual(idsOf(ownerRestore.json['ignored']), ['q:owner-gate-2'])
+    assert.deepEqual(idsOf(ownerRestore.json['pending']), ['q:owner-gate-1'])
+
+    // Older hosts that pass no Peer remain compatible on every route.
+    for (const [path, method, body] of [
+      ['/serverchan-watchdog/status', 'GET', undefined],
+      ['/serverchan-watchdog/config', 'GET', undefined],
+      ['/serverchan-watchdog/config', 'POST', JSON.stringify({ thresholdMinutes: 9 })],
+      ['/serverchan-watchdog/test', 'POST', '{}'],
+      ['/serverchan-watchdog/ignore', 'POST', JSON.stringify({ sessionId: session.id, id: 'q:owner-gate-2', restore: true })],
+    ] as Array<[string, string, string | undefined]>) {
+      const result = await callRoute(mount.routes, path, method, body)
+      assert.equal(result.status, 200, `${method} ${path}`)
+    }
+    assert.equal(pushes.length, 2)
   } finally {
     mount.cleanup()
     rmSync(dir, { recursive: true, force: true })

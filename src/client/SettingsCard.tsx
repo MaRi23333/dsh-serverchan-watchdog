@@ -76,6 +76,7 @@ const ERROR_KEYS: Record<string, WatchdogKey> = {
   'not-pending': 'settings.error.not-pending',
   'not-ignored': 'settings.error.not-ignored',
   'ignored-full': 'settings.error.ignored-full',
+  'forbidden': 'settings.error.forbidden',
 }
 
 function draftOf(view: WatchdogConfigView): Draft {
@@ -173,7 +174,9 @@ export function WatchdogSettings(props: {
       const view = await config()
       if (cancelled || !alive.current) return
       if (!view.ok) {
-        setLoadError(view.error ?? t('settings.error.unknown'))
+        const code = view.error ?? ''
+        const mapped = ERROR_KEYS[code]
+        setLoadError(mapped !== undefined ? t(mapped) : (code || t('settings.error.unknown')))
         return
       }
       setLoadError(null)
@@ -287,7 +290,7 @@ export function WatchdogSettings(props: {
       if (!alive.current) return
       setSaving(false)
       if (!view.ok) {
-        setSaveError(t('settings.error.unknown'))
+        setSaveError(t(ERROR_KEYS[view.error ?? ''] ?? 'settings.error.unknown'))
         return
       }
       adopt(view)
@@ -333,6 +336,8 @@ export function WatchdogSettings(props: {
   }
 
   const linkMode = modeOf(draft.webUrl)
+  const testErrorKey = testResult?.error !== undefined ? ERROR_KEYS[testResult.error] : undefined
+  const testErrorText = testErrorKey !== undefined ? t(testErrorKey) : (testResult?.error ?? '')
   const enabledNow = draft.enabled
   const statusTone: TagTone = enabledNow
     ? (credentialConfigured ? 'success' : 'warning')
@@ -642,7 +647,7 @@ export function WatchdogSettings(props: {
             className={clsx(css.feedback, testResult.ok ? css.feedbackOk : css.feedbackError)}
             role="status"
           >
-            {testResult.ok ? t('settings.test.ok') : `${t('settings.test.fail')}：${testResult.error ?? ''}`}
+            {testResult.ok ? t('settings.test.ok') : `${t('settings.test.fail')}：${testErrorText}`}
           </span>
         )}
         <span className={css.spacer} />

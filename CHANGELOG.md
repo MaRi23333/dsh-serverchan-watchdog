@@ -1,5 +1,10 @@
 # 更新记录 / Changelog
 
+## 0.3.2（2026-12-28）
+
+- 当宿主传入调用方 Peer 时，四条 HTTP 路由显式校验 `owner` 身份，拒绝非所有者（如 `share-viewer`）读取或修改设置、触发测试推送以及忽略或恢复确认；设置页对应提供中英文权限错误提示。不传递 Peer 的旧版宿主保持兼容。 / When the host supplies a caller Peer, all four HTTP routes explicitly require the `owner` principal and reject non-owners (such as `share-viewer`) from reading or changing settings, sending test pushes, or ignoring/restoring confirmations; the settings page shows a localized permission error. Hosts that pass no Peer remain supported.
+- 补齐 `dsh.client.inject` 中的 `@deepseek-ai/dsh-client-ui-primitives` 声明，对齐 DSH 0.4 的客户端注入契约。 / Added the missing `@deepseek-ai/dsh-client-ui-primitives` entry to `dsh.client.inject` to match the DSH 0.4 client injection contract.
+
 ## 0.3.1（2026-12-20）
 
 - 适配 DSH 0.3.0-rc.4 的 `ask_user_question` 定时问答模式：超时返回 `pending` 结果或宿主崩溃修复写入 `TOOL_OUTCOME_UNKNOWN` 后，原生 `ask_user_question` 调用会继续计时和提醒（不覆盖 PTC 子调用），收到 `user-question-reply`、其他错误/取消结果或会话销毁时停止跟踪并清理对应的忽略记录；无调用 ID 的结果不会误关闭仍在等待的定时问题。 / Adapted to DSH 0.3.0-rc.4's `ask_user_question` timed mode: after a timeout `pending` result or a host crash-repair `TOOL_OUTCOME_UNKNOWN` result, native `ask_user_question` calls keep timing and alerting (PTC sub-calls are not covered) until a `user-question-reply`, other error/cancellation result, or session disposal stops tracking and clears the matching dismissal; anonymous results no longer close a timed question that is still waiting.

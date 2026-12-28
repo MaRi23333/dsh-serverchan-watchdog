@@ -329,9 +329,10 @@ export interface SessionEventView {
  * Read a session's durable log in a way that works on both current DSH
  * (`snapshotEvents()`, 0.1.2+) and the older `session.events` array.
  * Constructor-seeded history is never published on `session/event`, so
- * recovery has to read the log — this is that read. In DSH 0.3.0-rc.4
- * `snapshotEvents()` is marked `@deprecated`, but the synchronous interface
- * still works; migrating to the replacement API is left for a later window.
+ * recovery has to read the log — this is that read. In DSH 0.3.0-rc.4 and
+ * DSH 0.4.0-rc.1 `snapshotEvents()` is marked `@deprecated`, but the
+ * synchronous interface is still available and works; migrating to the
+ * replacement API is left for a later window.
  * @param session - a live Session-like object, or anything else (returns []).
  */
 export function readSessionLog(session: unknown): readonly SessionEventView[] {

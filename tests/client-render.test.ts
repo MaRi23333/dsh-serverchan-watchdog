@@ -232,6 +232,23 @@ test('the primitives stay external so the shell owns their instance', () => {
   )
 })
 
+test('package.json declares the client primitives injection and drops the removed runtime', () => {
+  const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as {
+    dsh?: { client?: { inject?: unknown } }
+  }
+  const inject = pkg.dsh?.client?.inject
+  assert.ok(Array.isArray(inject), 'dsh.client.inject is not an array')
+  assert.ok(inject.includes('@deepseek-ai/dsh-client-ui-primitives'))
+  assert.ok(!inject.includes('@deepseek-ai/dsh-client-runtime'))
+})
+
+test('the client bundle ships localized copy for the owner-required error', () => {
+  const source = readFileSync(join(root, 'lib', 'client.js'), 'utf8')
+  assert.ok(source.includes('settings.error.forbidden'))
+  assert.ok(source.includes('仅本机所有者可访问或修改此设置'))
+  assert.ok(source.includes('Only the host owner can view or change these settings'))
+})
+
 test('the client bundle never ships the host half or its secrets path', () => {
   const source = readFileSync(join(root, 'lib', 'client.js'), 'utf8')
   // The browser half must not contain the AES-GCM store or the state filename.
